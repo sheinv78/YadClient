@@ -17,6 +17,7 @@ pub struct State {
     pub omit_revision: bool,
     pub revision_checks: usize,
     pub downloads: usize,
+    pub bytes_requested: usize,
     pub requests: usize,
     pub pages: Vec<usize>,
     pub wrong_range: bool,
@@ -54,6 +55,7 @@ impl Server {
             omit_revision: false,
             revision_checks: 0,
             downloads: 0,
+            bytes_requested: 0,
             requests: 0,
             pages: Vec::new(),
             wrong_range: false,
@@ -171,6 +173,7 @@ fn respond(
         let (start, end) = range.split_once('-').unwrap();
         let start = start.parse::<usize>().unwrap();
         let end = end.parse::<usize>().unwrap();
+        state.bytes_requested += end + 1 - start;
         let header_start = if state.wrong_range { start + 1 } else { start };
         let extra = format!(
             "Content-Range: bytes {header_start}-{end}/{}\r\n",

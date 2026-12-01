@@ -12,6 +12,7 @@ use std::sync::{Condvar, Mutex};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 const BLOCK_SIZE: u64 = 512 * 1024;
+const SEQUENTIAL_BLOCKS: usize = 8;
 const SLOTS: usize = 128;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -19,6 +20,16 @@ struct Block {
     file: Identity,
     size: u64,
     start: u64,
+}
+
+impl Block {
+    fn end(&self) -> u64 {
+        (self.start + BLOCK_SIZE).min(self.size)
+    }
+
+    fn length(&self) -> usize {
+        (self.end() - self.start) as usize
+    }
 }
 
 #[derive(Default)]
@@ -29,6 +40,33 @@ struct Slots {
 }
 
 impl Slots {
+    fn reserve(&mut self, first: Block) -> Vec<Block> {
+        let sequential = self.recent.back().is_some_and(|(previous, _)| {
+            previous.file == first.file
+                && previous.size == first.size
+                && previous.end() == first.start
+        });
+        let mut blocks = vec![first];
+        if sequential {
+            for _ in 1..SEQUENTIAL_BLOCKS {
+                let last = blocks.last().unwrap();
+                if last.end() == last.size {
+                    break;
+                }
+                let next = Block {
+                    start: last.end(),
+                    ..last.clone()
+                };
+                if self.loading.contains(&next) || self.recent.iter().any(|(key, _)| *key == next) {
+                    break;
+                }
+                blocks.push(next);
+            }
+        }
+        self.loading.extend(blocks.iter().cloned());
+        blocks
+    }
+
     fn read(&mut self, block: &Block, offset: usize, out: &mut [u8]) -> bool {
         let Some(index) = self.recent.iter().position(|(key, _)| key == block) else {
             return false;
@@ -109,58 +147,101 @@ impl ReadCache {
                 size,
                 start: block_start,
             };
-            let block_length = (size - block_start).min(BLOCK_SIZE) as usize;
             let offset = (start - block_start) as usize;
-            let count = (block_length - offset).min(out.len());
+            let count = (block.length() - offset).min(out.len());
             let (part, rest) = out.split_at_mut(count);
-            self.read_block(disk, block, block_length, offset, part)?;
+            self.read_block(disk, block, offset, part)?;
             start += count as u64;
             out = rest;
         }
         Ok(())
     }
 
-    fn read_block(
-        &self,
-        disk: &Disk,
-        block: Block,
-        length: usize,
-        offset: usize,
-        out: &mut [u8],
-    ) -> Result<()> {
+    fn read_block(&self, disk: &Disk, block: Block, offset: usize, out: &mut [u8]) -> Result<()> {
         let mut slots = self.slots.lock().unwrap();
         loop {
             if slots.read(&block, offset, out) {
                 return Ok(());
             }
-            if slots.loading.insert(block.clone()) {
+            if !slots.loading.contains(&block) {
                 break;
             }
             slots = self.ready.wait(slots).unwrap();
         }
+        let blocks = slots.reserve(block);
         drop(slots);
-
-        // Запрос одного блока не задерживает чтение других файлов и уже загруженных данных.
-        let bytes = (|| -> Result<Vec<u8>> {
-            let mut input = disk.open_range(
-                &block.file,
-                block.size as i64,
-                block.start as i64,
-                (block.start + length as u64) as i64,
-            )?;
-            let mut bytes = vec![0; length];
-            input.read_exact(&mut bytes)?;
-            Ok(bytes)
-        })();
+        let result = self.fetch(disk, &blocks, offset, out);
         let mut slots = self.slots.lock().unwrap();
-        slots.loading.remove(&block);
-        self.ready.notify_all();
-        let bytes = bytes?;
-        out.copy_from_slice(&bytes[offset..offset + out.len()]);
-        // При нехватке места успешно прочитанные байты всё равно доходят до приложения.
-        if slots.store(&self.directory, block, &bytes).is_err() {
-            slots.clear();
+        for block in blocks {
+            slots.loading.remove(&block);
         }
+        self.ready.notify_all();
+        result
+    }
+
+    fn fetch(&self, disk: &Disk, blocks: &[Block], offset: usize, out: &mut [u8]) -> Result<()> {
+        let first = &blocks[0];
+        let mut input = disk.open_range(
+            &first.file,
+            first.size as i64,
+            first.start as i64,
+            blocks.last().unwrap().end() as i64,
+        )?;
+        // Даже при упреждающем чтении в памяти находится только один блок ответа.
+        let mut buffer = vec![0; first.length()];
+        for (index, block) in blocks.iter().enumerate() {
+            let bytes = &mut buffer[..block.length()];
+            if let Err(error) = input.read_exact(bytes) {
+                if index == 0 {
+                    return Err(error.into());
+                }
+                break;
+            }
+            if index == 0 {
+                out.copy_from_slice(&bytes[offset..offset + out.len()]);
+            }
+            let mut slots = self.slots.lock().unwrap();
+            if slots.store(&self.directory, block.clone(), bytes).is_err() {
+                // Даже при нехватке места запрошенные приложением байты уже в out.
+                slots.clear();
+                break;
+            }
+            self.ready.notify_all();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evicts_the_least_recently_read_slot_and_removes_the_scratch_file() -> Result<()> {
+        let directory = crate::tests::TestRoot::new();
+        let key = |n: usize| Block {
+            file: Identity {
+                path: "disk:/sample".into(),
+                version: "one".into(),
+            },
+            size: (SLOTS + 1) as u64 * BLOCK_SIZE,
+            start: n as u64 * BLOCK_SIZE,
+        };
+        let mut slots = Slots::default();
+        for i in 0..SLOTS {
+            slots.store(&directory.0, key(i), &[i as u8])?;
+        }
+        let mut byte = [0];
+        assert!(slots.read(&key(0), 0, &mut byte));
+        slots.store(&directory.0, key(SLOTS), &[255])?;
+        assert!(!slots.read(&key(1), 0, &mut byte));
+        assert!(slots.read(&key(0), 0, &mut byte));
+        assert_eq!(byte, [0]);
+        assert!(slots.read(&key(SLOTS), 0, &mut byte));
+        assert_eq!(byte, [255]);
+        assert!(slots.data.as_ref().unwrap().metadata()?.len() <= 64 * 1024 * 1024);
+        drop(slots);
+        assert_eq!(std::fs::read_dir(&directory.0)?.count(), 0);
         Ok(())
     }
 }

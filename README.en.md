@@ -16,7 +16,7 @@ Closing the window minimizes the app to the system tray. Use its menu to open th
 
 The aim is an always-available cloud drive with a small memory and disk footprint. YadClient fetches directory listings on first access. When you revisit a folder, it can show the previous listing immediately and refresh it in the background.
 
-Recently read file ranges are cached on the local disk. The cache uses up to 64 MiB, tracks the cloud file version and is cleared when the drive disconnects. Edited files stay in a separate upload queue until Yandex confirms receipt.
+The first read fetches up to 512 KiB. For sequential reads, YadClient combines adjacent blocks into requests of up to 4 MiB. Recently read ranges are cached on the local disk. The cache uses up to 64 MiB, tracks the cloud file version and is cleared when the drive disconnects. Edited files stay in a separate upload queue until Yandex confirms receipt.
 
 ### Tray memory usage
 

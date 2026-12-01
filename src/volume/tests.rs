@@ -80,6 +80,45 @@ fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> 
 }
 
 #[test]
+fn sequential_reads_share_ranges_without_downloading_the_whole_file_on_open() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let expected: Vec<u8> = (0..6 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(FILE.into(), Some(expected.clone()));
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let file = volume
+        .lookup(
+            &mut volume.namespace.lock().unwrap(),
+            &PathBuf::from("Архив").join(LEAF),
+        )
+        .unwrap();
+    let before = server.state.lock().unwrap().requests;
+    let mut buffer = vec![0; 65536];
+    for (index, chunk) in expected.chunks(buffer.len()).enumerate() {
+        let offset = (index * buffer.len()) as i64;
+        assert_eq!(
+            volume.read(&file, offset, &mut buffer),
+            Ok(chunk.len() as u32)
+        );
+        assert_eq!(buffer, chunk);
+        if index == 0 {
+            let state = server.state.lock().unwrap();
+            assert_eq!(state.bytes_requested, 512 * 1024);
+        }
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.requests - before, 9);
+    assert_eq!(state.downloads, 3);
+    assert_eq!(state.bytes_requested, expected.len());
+    Ok(())
+}
+
+#[test]
 fn explorer_reuses_space_until_its_deadline() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();

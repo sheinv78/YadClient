@@ -61,7 +61,8 @@ $start = [Diagnostics.ProcessStartInfo]::new()
 $start.UseShellExecute = $false
 if ($bundle) {
     $start.FileName = $Package
-    $processName = [IO.Path]::GetFileNameWithoutExtension($Package)
+    # В WiX 5 интерфейс комплекта выполняется в отдельном процессе.
+    $processName = 'wixstdba'
     foreach ($argument in '/norestart', '/log', $Log) { $start.ArgumentList.Add($argument) }
 } else {
     $start.FileName = 'msiexec.exe'
