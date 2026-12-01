@@ -1,6 +1,26 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=WINFSP_SDK");
+    println!("cargo:rerun-if-changed=src/volume/winfsp.c");
+    let sdk = env::var_os("WINFSP_SDK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("ProgramFiles(x86)").expect("Windows x64 is required"))
+                .join("WinFsp")
+        });
+    cc::Build::new()
+        .file("src/volume/winfsp.c")
+        .include(sdk.join("inc"))
+        .flag_if_supported("/utf-8")
+        .compile("yadvolume");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        sdk.join("lib").display()
+    );
+    println!("cargo:rustc-link-lib=winfsp-x64");
+    println!("cargo:rustc-link-lib=delayimp");
+    println!("cargo:rustc-link-arg=/DELAYLOAD:winfsp-x64.dll");
     println!("cargo:rerun-if-changed=assets/yadclient.ico");
     println!("cargo:rerun-if-changed=src/gui/window.rc");
     println!("cargo:rerun-if-changed=src/gui/window.manifest");

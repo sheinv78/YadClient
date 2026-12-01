@@ -1090,6 +1090,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "widestring"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c168940144dd21fd8046987c16a46a33d5fc84eec29ef9dcddc2ac9e31526b7c"
+
+[[package]]
 name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1289,13 +1295,15 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yadclient"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "reqwest",
  "serde",
  "serde_json",
  "time",
+ "widestring",
  "windows",
  "windows-sys 0.59.0",
 ]

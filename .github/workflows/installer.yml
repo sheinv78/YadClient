@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the MSI
+      - name: Build the offline installers
         run: ./installer/build.ps1
       - name: Check installation, upgrade, repair and removal
         shell: pwsh
@@ -34,17 +34,36 @@ jobs:
           $packages = @(Get-ChildItem target/installer -Filter 'YadClient-*-x64.msi' -File)
           if ($packages.Count -ne 1) { throw 'Expected one installer.' }
           ./installer/verify.ps1 -Msi $packages[0].FullName
+      - name: Verify the offline bundle on a Windows runner
+        shell: pwsh
+        run: |
+          $setup = Get-Item 'target/installer/YadClient-*-x64.exe'
+          $log = Join-Path $PWD 'target/installer/bundle-smoke.log'
+          $p = Start-Process $setup.FullName -ArgumentList '/quiet','/norestart','/log',$log -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
+          try {
+            $env:WINFSP_SDK = (Resolve-Path 'target/winfsp-sdk/DYNAMIC').Path
+            cargo test --locked
+            if ($LASTEXITCODE) { throw 'Tests failed.' }
+            cargo test --locked --lib winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads -- --ignored --nocapture
+            if ($LASTEXITCODE) { throw 'WinFsp drive test failed.' }
+          } finally {
+            $p = Start-Process $setup.FullName -ArgumentList '/uninstall','/quiet','/norestart' -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "Bundle uninstall failed: $($p.ExitCode)" }
+          }
       - name: Save Windows Installer diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-logs
-          path: target/installer/smoke/*/*.log
+          path: |
+            target/installer/smoke/*/*.log
+            target/installer/bundle-smoke*.log
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-msi
-          path: target/installer/YadClient-*-x64*.msi
+          name: windows-setup
+          path: target/installer/YadClient-*-x64*.exe
           if-no-files-found: error
 
   publish:
@@ -56,8 +75,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-msi
-      - name: Publish the tested MSI
+          name: windows-setup
+      - name: Publish the tested offline installers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,11 +84,11 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Invalid release tag: $tag" }
           $version = $Matches[1]
-          $msi = (Resolve-Path -LiteralPath "YadClient-$version-x64.msi" -ErrorAction Stop).Path
-          $english = (Resolve-Path -LiteralPath "YadClient-$version-x64-en-US.msi" -ErrorAction Stop).Path
+          $setup = (Resolve-Path -LiteralPath "YadClient-$version-x64.exe" -ErrorAction Stop).Path
+          $english = (Resolve-Path -LiteralPath "YadClient-$version-x64-en-US.exe" -ErrorAction Stop).Path
           @(
-            "Русский мастер Windows x64 — [скачать MSI](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64.msi). На последнем экране можно запустить YadClient."
+            "Русский мастер Windows x64 — [скачать установщик](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64.exe). На последнем экране можно запустить YadClient."
             ''
-            "English Windows x64 setup — [download the MSI](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64-en-US.msi). Select Finish to open YadClient."
+            "English Windows x64 setup — [download the offline installer](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64-en-US.exe). Select Launch on the final screen to open YadClient."
           ) | Set-Content -LiteralPath release-notes.md -Encoding utf8
-          gh release create $tag $msi $english --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md
+          gh release create $tag $setup $english --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md

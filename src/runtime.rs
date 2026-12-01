@@ -5,7 +5,7 @@ use crate::{
     disk::{Disk, User},
     drive::Drive,
     i18n::{Language, Text},
-    settings::{DriveLabel, MountMode, PreviousRoot, Settings},
+    settings::{DriveLabel, PreviousRoot, Settings},
     wide,
 };
 use std::ffi::OsString;
@@ -23,6 +23,9 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::{Console::*, Registry::*, Threading::*};
 use windows_sys::core::w;
+
+#[cfg(test)]
+use crate::settings::MountMode;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 const AUTO_RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -80,8 +83,13 @@ impl<'a> StopEvent<'a> {
     }
 }
 
+#[cfg(test)]
 pub fn stop(path: &Path) -> Result<()> {
-    let name = event_name(&fs::canonicalize(path)?);
+    signal_stop(&fs::canonicalize(path)?)
+}
+
+fn signal_stop(path: &Path) -> Result<()> {
+    let name = event_name(path);
     let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, name.as_ptr()) };
     if handle.is_null() {
         return Err(format!("Provider is not running: {}", io::Error::last_os_error()).into());
@@ -97,16 +105,19 @@ fn ready_event(parent: u32) -> Vec<u16> {
     wide(format!("Local\\YadClient.BackgroundReady.{parent}"))
 }
 
-pub fn run(path: &Path, reconnect: bool, parent: Option<u32>) -> Result<()> {
+pub fn run(letter: char, reconnect: bool, parent: Option<u32>) -> Result<()> {
     let _instance = crate::instance::Instance::profile()?.claim_console()?;
-    let disk = Disk::new(&credentials::read()?)?;
-    serve_with(
-        path,
-        reconnect,
-        disk,
-        &storage()?,
+    crate::drive::cleanup()?;
+    let settings = Settings {
+        letter,
+        ..Settings::load()?
+    };
+    run_volume(
+        settings,
         &AtomicBool::new(false),
+        reconnect,
         parent,
+        || {},
         |_| {},
     )
 }
@@ -147,6 +158,7 @@ fn storage() -> Result<PathBuf> {
     Ok(fs::canonicalize(data)?.join("YadClient"))
 }
 
+#[cfg(test)]
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Text::FolderRequired.into());
@@ -169,6 +181,7 @@ fn canonical_destination(path: &Path) -> Result<PathBuf> {
     Err(Text::DirectoryRequired.into())
 }
 
+#[cfg(test)]
 fn overlaps(a: &Path, b: &Path) -> bool {
     let key = |p: &Path| PathBuf::from(p.as_os_str().to_string_lossy().to_uppercase());
     let (a, b) = (key(a), key(b));
@@ -203,23 +216,92 @@ impl PreviousRoot {
 }
 
 pub fn run_desktop(
-    previous: &Settings,
-    requested: Settings,
+    settings: Settings,
     cancelled: &AtomicBool,
     ready: impl FnMut(),
     report: impl FnMut(Progress),
 ) -> Result<()> {
-    desktop_session(
-        previous,
-        requested,
-        Disk::new(&credentials::read()?)?,
-        &storage()?,
-        cancelled,
-        ready,
-        report,
+    run_volume(settings, cancelled, true, None, ready, report)
+}
+
+fn run_volume(
+    mut settings: Settings,
+    cancelled: &AtomicBool,
+    reconnect: bool,
+    parent: Option<u32>,
+    mut ready: impl FnMut(),
+    mut report: impl FnMut(Progress),
+) -> Result<()> {
+    let storage = storage()?;
+    let disk = Disk::new(&credentials::read()?)?;
+    let stop = StopEvent::new(&storage, cancelled)?;
+    if !crate::drive::available(settings.letter) {
+        return Err(Text::DriveOccupied.into());
+    }
+    signal_ready(parent)?;
+    unsafe {
+        SetConsoleCtrlHandler(Some(interrupt), TRUE);
+    }
+    let user = loop {
+        if stop.stopped() {
+            return Ok(());
+        }
+        report(Progress::Connecting);
+        match disk.user() {
+            Ok(user) => break user,
+            Err(e) if reconnect => {
+                report(Progress::Retrying(e.to_string()));
+                if stop.wait(10) {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if let Some(old) = &settings.previous {
+        if old.account != user.uid {
+            return Err(Text::FolderBelongsToOtherAccount.into());
+        }
+        let _lock = StopEvent::new(&old.path, cancelled)?;
+        old.retire(&storage)?;
+    }
+    if !settings.folder.as_os_str().is_empty()
+        && settings.folder.try_exists()?
+        && cloud::installed_registration(&settings.folder)?
+        && let Some(binding) = cloud::binding(&settings.folder)?
+    {
+        if binding.account != user.uid {
+            return Err(Text::FolderBelongsToOtherAccount.into());
+        }
+        let old = PreviousRoot {
+            path: fs::canonicalize(&settings.folder)?,
+            account: binding.account,
+            generation: binding.generation,
+        };
+        let _lock = StopEvent::new(&old.path, cancelled)?;
+        old.retire(&storage)?;
+    }
+    settings.folder.clear();
+    settings.previous = None;
+    settings.drive_label = Some(DriveLabel {
+        account: user.uid.clone(),
+        label: user.drive_label().to_owned(),
+    });
+    settings.resume = true;
+    let volume = crate::volume::Volume::new(disk, &user.uid, user.drive_label(), &storage)?;
+    volume.serve(
+        settings.letter,
+        || stop.wait(1),
+        || {
+            settings.save_in(&storage)?;
+            ready();
+            Ok(())
+        },
+        &mut report,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn desktop_session(
     previous: &Settings,
     mut requested: Settings,
@@ -373,6 +455,7 @@ fn state_directory(
     Ok(storage.join("state").join(name))
 }
 
+#[cfg(test)]
 fn recover_detached(root: &Path, storage: &Path, account: &str) -> Result<String> {
     let prefix = root_key(root)?;
     let directory = storage.join("state");
@@ -412,36 +495,32 @@ fn recover_detached(root: &Path, storage: &Path, account: &str) -> Result<String
     Ok(generation)
 }
 
-pub fn status(path: &Path, language: Language) -> Result<()> {
-    let path = fs::canonicalize(path)?;
-    let binding = crate::cloud::binding(&path)?.ok_or(Text::NotConnected)?;
-    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name(&path).as_ptr()) };
-    let running = if handle.is_null() {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
-            return Err(error.into());
-        }
-        false
-    } else {
-        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
-        true
+pub fn stop_volume() -> Result<()> {
+    let path = storage()?;
+    signal_stop(&path)
+}
+
+pub fn volume_status(language: Language) -> Result<()> {
+    let state = storage()?;
+    let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name(&state).as_ptr()) };
+    let running = !raw.is_null();
+    if running {
+        drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+    } else if io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
+        return Err(io::Error::last_os_error().into());
+    }
+    let settings = Settings::load()?;
+    let pending = match settings.drive_label {
+        Some(user) => crate::volume::pending_count(&state, &user.account)?,
+        None => 0,
     };
-    let sync = catalog::Sync::open(
-        &path,
-        state_directory(&path, &storage()?, &binding)?,
-        &binding.account,
-    )?;
-    let (pending, upload, skipped) = sync.local_status()?;
     println!(
         "{}: {}",
         language.text(Text::Running),
         language.text(if running { Text::Yes } else { Text::No })
     );
     println!("{}: {pending}", language.text(Text::Pending));
-    println!("{}: {skipped}", language.text(Text::Skipped));
-    if let Some(key) = upload {
-        println!("{}: {}", language.text(Text::QueuedUpload), key.display());
-    }
+    println!("{}: {}:", language.text(Text::DriveLetter), settings.letter);
     Ok(())
 }
 
@@ -458,6 +537,7 @@ pub fn serve(path: &Path, reconnect: bool, disk: Disk, storage: &Path) -> Result
     )
 }
 
+#[cfg(test)]
 pub(crate) fn serve_with(
     path: &Path,
     reconnect: bool,
@@ -474,6 +554,7 @@ pub(crate) fn serve_with(
     serve_session(&path, reconnect, disk, storage, &stop, |_| Ok(()), report)
 }
 
+#[cfg(test)]
 fn serve_session(
     path: &Path,
     reconnect: bool,
@@ -564,7 +645,9 @@ fn serve_session(
     Ok(())
 }
 
+#[cfg(test)]
 struct Changes(HANDLE);
+#[cfg(test)]
 impl Changes {
     fn new(path: &Path) -> Result<Self> {
         let handle = unsafe {
@@ -607,6 +690,7 @@ impl Changes {
         Ok(false)
     }
 }
+#[cfg(test)]
 impl Drop for Changes {
     fn drop(&mut self) {
         unsafe {
@@ -615,7 +699,7 @@ impl Drop for Changes {
     }
 }
 
-pub fn background(path: &Path) -> Result<()> {
+pub fn background(letter: char) -> Result<()> {
     let instance = crate::instance::Instance::profile()?;
     if instance.running()? {
         return Err(Text::AppRunning.into());
@@ -639,7 +723,7 @@ pub fn background(path: &Path) -> Result<()> {
     let ready = unsafe { OwnedHandle::from_raw_handle(raw) };
     let child = Command::new(std::env::current_exe()?)
         .arg("serve")
-        .arg(path)
+        .arg(format!("{letter}:"))
         .arg(pid.to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -655,24 +739,15 @@ pub fn background(path: &Path) -> Result<()> {
     }
 }
 
-pub fn autostart(path: Option<&Path>) -> Result<()> {
-    let command = if let Some(path) = path {
-        let executable = std::env::current_exe()?;
-        let path = std::path::absolute(path)?;
+pub fn autostart(letter: Option<char>) -> Result<()> {
+    if let Some(letter) = letter {
         let mut command = OsString::from("\"");
-        command.push(executable);
-        command.push("\" background \"");
-        command.push(path.as_os_str());
-        // Закрывающая кавычка после обратной косой черты меняет разбор аргумента.
-        if path.as_os_str().to_string_lossy().ends_with('\\') {
-            command.push("\\");
-        }
-        command.push("\"");
-        Some(command)
+        command.push(std::env::current_exe()?);
+        command.push(format!("\" background {letter}:"));
+        set_startup(Some(command))
     } else {
-        None
-    };
-    set_startup(command)
+        cleanup_startup()
+    }
 }
 
 fn set_startup(command: Option<OsString>) -> Result<()> {

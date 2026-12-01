@@ -1,17 +1,18 @@
-use crate::{
-    Result,
-    i18n::{Language, Text},
-    journal,
-};
+use crate::{Result, i18n::Language, journal};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MountMode {
     Drive,
     #[default]
     Folder,
+}
+
+fn empty_path(p: &std::path::Path) -> bool {
+    p.as_os_str().is_empty()
 }
 
 fn default_letter() -> char {
@@ -33,11 +34,13 @@ pub struct DriveLabel {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "empty_path")]
     pub folder: PathBuf,
     pub resume: bool,
     #[serde(default)]
     pub language: Option<Language>,
-    #[serde(default)]
+    #[cfg(test)]
+    #[serde(default, skip_serializing)]
     pub mode: MountMode,
     #[serde(default = "default_letter")]
     pub letter: char,
@@ -60,12 +63,10 @@ impl Settings {
         match fs::File::open(Self::file()?) {
             Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
-                folder: PathBuf::from(
-                    std::env::var_os("USERPROFILE").ok_or("USERPROFILE is missing")?,
-                )
-                .join(Language::system().text(Text::DefaultFolder)),
+                folder: PathBuf::new(),
                 resume: false,
                 language: None,
+                #[cfg(test)]
                 mode: MountMode::Drive,
                 letter: crate::drive::preferred(),
                 previous: None,

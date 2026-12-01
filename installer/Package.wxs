@@ -8,6 +8,7 @@
 
     <Icon Id="YadClient.ico" SourceFile="assets/yadclient.ico" />
     <Property Id="ARPPRODUCTICON" Value="YadClient.ico" />
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/sheinv78/YadClient" />
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="!(bindpath.Binaries)\license.rtf" />
@@ -21,9 +22,12 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchClient" Order="1"
                Condition='WIXUI_EXITDIALOGOPTIONALCHECKBOX = "1" AND NOT Installed AND NOT REMOVE AND UILevel = 5' />
     </UI>
+    <CustomAction Id="StopInstalledClient" FileRef="ConsoleExe" ExeCommand="installer-stop"
+                  Execute="immediate" Impersonate="yes" Return="check" />
     <CustomAction Id="CleanupUserIntegration" FileRef="ConsoleExe" ExeCommand="uninstall-cleanup"
                   Execute="deferred" Impersonate="yes" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="StopInstalledClient" Before="InstallValidate" Condition='Installed AND REMOVE~="ALL" AND ?Client=3' />
       <Custom Action="CleanupUserIntegration" Before="RemoveFiles"
               Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ?Client=3' />
     </InstallExecuteSequence>
@@ -37,16 +41,26 @@
 
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProfileData" Name="YadClient">
+        <Directory Id="RuntimeCache" Name="runtime">
+          <Directory Id="RuntimeVersion" Name="2.2.26323" />
+        </Directory>
+      </Directory>
       <Directory Id="UserPrograms" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="YadClient">
           <Component Id="Client" Guid="4DB2A7AF-A5F3-40F3-B696-8C0CFE3D8648">
             <File Id="DesktopExe" Source="!(bindpath.Binaries)\yadclient-gui.exe" />
             <File Id="ConsoleExe" Source="!(bindpath.Binaries)\yadclient.exe" />
+            <File Id="WinFspPayload" Name="WinFsp.msi" Source="!(bindpath.Binaries)\WinFsp.msi" />
             <File Id="License" Source="LICENSE" Name="LICENSE.txt" />
             <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="YadClient"
                       Target="[#DesktopExe]" WorkingDirectory="INSTALLFOLDER" />
             <RegistryValue Root="HKCU" Key="Software\YadClient\Installer" Name="Directory"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <RemoveFile Id="RemoveRuntimeLibrary" Directory="RuntimeVersion" Name="winfsp-x64.dll" On="uninstall" />
+            <RemoveFolder Id="RemoveRuntimeVersion" Directory="RuntimeVersion" On="uninstall" />
+            <RemoveFolder Id="RemoveEmptyProfile" Directory="ProfileData" On="uninstall" />
+            <RemoveFolder Id="RemoveRuntimeCache" Directory="RuntimeCache" On="uninstall" />
             <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
             <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserPrograms" On="uninstall" />
           </Component>

@@ -9,6 +9,119 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
+#[ignore = "mounts a temporary WinFsp volume in the current Windows session"]
+fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let letter = drive::preferred();
+    let root = drive::Drive::path(letter);
+    for pass in 0..2 {
+        let (ready, mounted) = std::sync::mpsc::channel();
+        let (quit, stop) = std::sync::mpsc::channel();
+        let dir = storage.0.clone();
+        let disk = server.disk();
+        let worker = std::thread::spawn(move || {
+            volume::Volume::new(disk, "12345", "drive.test", &dir)?.serve(
+                letter,
+                || {
+                    !matches!(
+                        stop.recv_timeout(Duration::from_millis(100)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    )
+                },
+                || Ok(()),
+                |progress| {
+                    let _ = ready.send(progress);
+                },
+            )
+        });
+        let check = (|| -> Result<()> {
+            mounted.recv_timeout(Duration::from_secs(20))?;
+            if pass == 0 {
+                let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
+                assert_eq!(fs::read(root.join("Архив").join(LEAF))?, expected);
+                fs::write(root.join("write.txt"), b"a document")?;
+                fs::rename(root.join("write.txt"), root.join("renamed.txt"))?;
+                assert_eq!(fs::read(root.join("renamed.txt"))?, b"a document");
+                assert_eq!(
+                    server.state.lock().unwrap().files["disk:/renamed.txt"].as_deref(),
+                    Some(&b"a document"[..])
+                );
+                fs::remove_file(root.join("renamed.txt"))?;
+                server.state.lock().unwrap().fail_move = true;
+                fs::write(root.join("pending.txt"), b"keep these bytes")?;
+            } else {
+                assert_eq!(fs::read(root.join("pending.txt"))?, b"keep these bytes");
+                assert_eq!(
+                    server.state.lock().unwrap().files["disk:/pending.txt"].as_deref(),
+                    Some(&b"keep these bytes"[..])
+                );
+            }
+            Ok(())
+        })();
+        let _ = quit.send(());
+        let ended = worker.join().unwrap();
+        check?;
+        if pass == 0 {
+            assert!(ended.is_err());
+        } else {
+            ended?;
+        }
+        server.state.lock().unwrap().fail_move = false;
+        assert!(drive::available(letter));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an installed, connected client and explicit YADCLIENT_LIVE_DRIVE"]
+fn installed_volume_round_trips_bytes_through_yandex() -> Result<()> {
+    use std::io::Write;
+    let Some(letter) = std::env::var("YADCLIENT_LIVE_DRIVE").ok() else {
+        return Ok(());
+    };
+    if letter.len() != 1 || !matches!(letter.as_bytes()[0], b'D'..=b'Z') {
+        return Err("Invalid test drive".into());
+    }
+    let disk = disk::Disk::new(&credentials::read()?)?;
+    let id = journal::unique_id()?;
+    let name = format!("YadClient-check-{id}.txt");
+    let remote = format!("disk:/{name}");
+    let path = drive::Drive::path(letter.as_bytes()[0] as char).join(&name);
+    let bytes = format!("YadClient WinFsp {id}\r\n").into_bytes();
+    assert!(disk.resource(&remote)?.is_none());
+    let mut file = fs::File::create_new(&path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let saved = loop {
+        if let Some(item) = disk.resource(&remote)? {
+            break item;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("Upload timed out: {name}").into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let size = saved.length()?;
+    let mut downloaded = Vec::new();
+    disk.open_range(&saved.identity(), size, 0, size)?
+        .read_to_end(&mut downloaded)?;
+    assert_eq!(downloaded, bytes);
+    assert_eq!(fs::read(&path)?, bytes);
+    fs::remove_file(&path)?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while disk.resource(&remote)?.is_some() {
+        if Instant::now() >= deadline {
+            return Err(format!("Cloud deletion timed out: {name}").into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+#[test]
 fn disk_lists_pages_and_validates_bytes_and_versions() -> Result<()> {
     let server = Server::new();
     let disk = server.disk();

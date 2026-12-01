@@ -61,14 +61,14 @@ struct Link {
     operation_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Dir,
     File,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Resource {
     #[serde(rename = "type")]
     pub kind: Kind,
@@ -115,6 +115,19 @@ impl Resource {
 }
 
 impl Disk {
+    pub fn space(&self) -> Result<(u64, u64)> {
+        #[derive(Deserialize)]
+        struct Space {
+            total_space: u64,
+            used_space: u64,
+        }
+        let space: Space = self.get("", &[("fields", "total_space,used_space")])?;
+        Ok((
+            space.total_space,
+            space.total_space.saturating_sub(space.used_space),
+        ))
+    }
+
     pub fn new(token: &str) -> Result<Self> {
         Self::connect(API, token)
     }
@@ -270,10 +283,18 @@ impl Disk {
     }
 
     pub fn move_new(&self, from: &str, to: &str) -> Result<()> {
+        self.rename(from, to, false)
+    }
+
+    pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<()> {
         self.finish(self.request(
             Method::POST,
             "/resources/move",
-            &[("from", from), ("path", to), ("overwrite", "false")],
+            &[
+                ("from", from),
+                ("path", to),
+                ("overwrite", if replace { "true" } else { "false" }),
+            ],
         )?)
     }
 

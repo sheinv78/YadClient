@@ -1,7 +1,7 @@
 <WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US" Codepage="1252">
   <String Id="Language" Value="1033" />
   <String Id="LaunchClient" Value="Launch YadClient" />
-  <String Id="NextStep" Value="Open YadClient to sign in to Yandex, choose a drive letter or folder, and set up automatic startup. You can also open it later from the Start menu." />
+  <String Id="NextStep" Value="Open YadClient to sign in to Yandex, choose a drive letter and enable automatic startup." />
   <String Id="NewerInstalled" Value="A newer version of YadClient is already installed." />
   <String Id="WindowsVersion" Value="YadClient requires Windows 10 version 1709 or later." />
 </WixLocalization>

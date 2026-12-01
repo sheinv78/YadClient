@@ -1,15 +1,15 @@
+mod about;
 mod tray;
 
 use crate::{
-    Error, Result, cloud, credentials, drive,
+    Error, Result, credentials, drive,
     i18n::{Language, Text},
     runtime,
-    settings::{MountMode, Settings},
+    settings::Settings,
     wide,
 };
 use std::ffi::{OsStr, OsString};
 use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
     Arc,
@@ -27,8 +27,6 @@ use windows_sys::Win32::UI::{
 };
 use windows_sys::core::w;
 
-const FOLDER: i32 = 1001;
-const BROWSE: i32 = 1002;
 const LABEL: i32 = 1003;
 const INPUT: i32 = 1004;
 const LOGIN: i32 = 1005;
@@ -41,16 +39,14 @@ const OPEN: i32 = 1011;
 const EXIT: i32 = 1012;
 const LANGUAGE_LABEL: i32 = 1013;
 const LANGUAGE: i32 = 1014;
-const FOLDER_LABEL: i32 = 1015;
-const AS_DRIVE: i32 = 1016;
+const LETTER_LABEL: i32 = 1016;
 const LETTER: i32 = 1017;
 const AUTOSTART: i32 = 1018;
-const FOLDER_OPTIONS: i32 = 1019;
 const HIDE: i32 = 1020;
 const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
 const RESET_TRAY: i32 = 1023;
-const FILE_STATUS: i32 = 1024;
+const ABOUT: i32 = 1025;
 const ACTION: u32 = WM_APP + 1;
 const TRAY_CALLBACK: u32 = WM_APP + 2;
 const WAKE: u32 = WM_APP + 3;
@@ -143,29 +139,6 @@ fn message(window: HWND, value: &str, flags: u32) {
     }
 }
 
-fn browse(window: HWND, language: Language) -> Option<PathBuf> {
-    let mut display = [0; 260];
-    let mut info: BROWSEINFOW = unsafe { mem::zeroed() };
-    info.hwndOwner = window;
-    let title = wide(language.text(Text::PickFolder));
-    info.lpszTitle = title.as_ptr();
-    info.pszDisplayName = display.as_mut_ptr();
-    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    let item = unsafe { SHBrowseForFolderW(&info) };
-    if item.is_null() {
-        return None;
-    }
-    let mut path = vec![0; 32768];
-    let ok = unsafe {
-        SHGetPathFromIDListEx(item, path.as_mut_ptr(), path.len() as u32, GPFIDL_DEFAULT)
-    };
-    unsafe {
-        CoTaskMemFree(item.cast());
-    }
-    let end = path.iter().position(|&ch| ch == 0)?;
-    (ok != 0 && end > 0).then(|| PathBuf::from(OsString::from_wide(&path[..end])))
-}
-
 fn position(window: HWND, id: i32, x: i32, y: i32, width: i32, height: i32) {
     let mut rect = RECT {
         left: x,
@@ -191,7 +164,6 @@ struct App {
     window: HWND,
     tray: tray::Tray,
     settings: Settings,
-    folder_expanded: bool,
     notices: Notifications,
     events: mpsc::Receiver<Event>,
     signed: bool,
@@ -212,14 +184,13 @@ impl App {
     fn new(window: HWND, settings: Settings) -> Result<Self> {
         let (sender, events) = mpsc::channel();
         let signed = credentials::read().is_ok_and(|token| !token.is_empty());
-        let bound = cloud::binding(&settings.folder).ok().flatten().is_some();
+        let bound = false;
         let status = if signed {
             Text::Stopped
         } else {
             Text::SignInToConnect
         };
         let language = settings.language.unwrap_or_else(Language::system);
-        check(window, AS_DRIVE, settings.mode == MountMode::Drive);
         check(window, AUTOSTART, runtime::gui_startup_enabled()?);
         let mut index = 0;
         for letter in 'D'..='Z' {
@@ -243,7 +214,6 @@ impl App {
             window,
             tray: tray::Tray::new(window)?,
             settings,
-            folder_expanded: false,
             notices: Notifications {
                 window: window as usize,
                 sender,
@@ -273,7 +243,7 @@ impl App {
     fn action_label(&self) -> &'static str {
         self.language.text(if self.cancel.is_some() {
             Text::Pause
-        } else if self.bound {
+        } else if self.settings.drive_label.is_some() {
             Text::Resume
         } else {
             Text::Connect
@@ -283,8 +253,13 @@ impl App {
     fn apply_language(&mut self) {
         let language = self.language;
         language.apply_to_ui_thread();
+        let title = format!(
+            "{} ({})",
+            language.text(Text::Title),
+            env!("CARGO_PKG_VERSION")
+        );
         unsafe {
-            SetWindowTextW(self.window, wide(language.text(Text::Title)).as_ptr());
+            SetWindowTextW(self.window, wide(title).as_ptr());
             SendDlgItemMessageW(self.window, LANGUAGE, CB_RESETCONTENT, 0, 0);
             for name in [language.text(Text::SystemLanguage), "Русский", "English"] {
                 SendDlgItemMessageW(
@@ -304,12 +279,12 @@ impl App {
         }
         for (id, message) in [
             (LANGUAGE_LABEL, Text::LanguageLabel),
-            (AS_DRIVE, Text::AsDrive),
+            (LETTER_LABEL, Text::DriveLetter),
             (AUTOSTART, Text::AtLogon),
-            (BROWSE, Text::Browse),
             (REGISTER, Text::CreateApp),
             (STATUS_LABEL, Text::Status),
-            (OPEN, Text::OpenFolder),
+            (ABOUT, Text::About),
+            (OPEN, Text::OpenDrive),
             (EXIT, Text::Exit),
         ] {
             label(self.window, id, language.text(message));
@@ -335,31 +310,7 @@ impl App {
     fn layout(&self) {
         let window = self.window;
         let project_login = self.project_login();
-        let as_drive = checked(window, AS_DRIVE);
-        let show_path = !as_drive || self.folder_expanded;
-        visible(window, LETTER, as_drive);
-        for id in [FOLDER_LABEL, FOLDER, BROWSE] {
-            visible(window, id, show_path);
-        }
-        label(
-            window,
-            FOLDER_LABEL,
-            self.language.text(if as_drive {
-                Text::WorkingFolder
-            } else {
-                Text::Folder
-            }),
-        );
-        label(
-            window,
-            FOLDER_OPTIONS,
-            self.language.text(if self.folder_expanded {
-                Text::HideFolderPath
-            } else {
-                Text::ShowFolderPath
-            }),
-        );
-        let account_y = if show_path { 59 } else { 25 };
+        let account_y = 25;
         position(window, LABEL, 12, account_y + 2, 205, 11);
         position(window, INPUT, 12, account_y + 15, 214, 15);
         position(window, REGISTER, 12, account_y + 36, 102, 16);
@@ -384,11 +335,11 @@ impl App {
             16,
         );
         position(window, AUTOSTART, 12, options_y, 170, 16);
-        position(window, FOLDER_OPTIONS, 203, options_y, 111, 17);
         position(window, STATUS_LABEL, 12, options_y + 24, 302, 10);
         position(window, STATUS, 12, options_y + 36, 302, 21);
-        position(window, TOGGLE, 12, options_y + 59, 95, 17);
-        position(window, OPEN, 112, options_y + 59, 94, 17);
+        position(window, TOGGLE, 12, options_y + 59, 80, 17);
+        position(window, OPEN, 96, options_y + 59, 80, 17);
+        position(window, ABOUT, 180, options_y + 59, 72, 17);
         position(window, EXIT, 256, options_y + 59, 58, 17);
         let mut size = RECT {
             left: 0,
@@ -464,11 +415,9 @@ impl App {
     fn refresh_controls(&self) {
         let window = self.window;
         let idle = self.cancel.is_none() && !self.signing && !self.quitting;
-        visible(window, FOLDER_OPTIONS, checked(window, AS_DRIVE) && idle);
-        for id in [FOLDER, BROWSE, AS_DRIVE, INPUT, LOGIN, REGISTER, SWITCH] {
+        for id in [LETTER, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
         }
-        enable(window, LETTER, idle && checked(window, AS_DRIVE));
         enable(window, LANGUAGE, !self.connecting);
         if let Some(cancelled) = &self.browser_cancel {
             enable(
@@ -484,15 +433,6 @@ impl App {
             self.signed && !self.stopping() && !self.quitting,
         );
         enable(window, OPEN, self.bound);
-        label(window, OPEN, self.language.text(self.open_label()));
-    }
-
-    fn open_label(&self) -> Text {
-        if self.settings.mode == MountMode::Drive && drive::Drive::attached(self.settings.letter) {
-            Text::OpenDrive
-        } else {
-            Text::OpenFolder
-        }
     }
 
     fn status_text(&self) -> String {
@@ -525,23 +465,7 @@ impl App {
         if self.cancel.is_some() || !self.signed || self.quitting {
             return Ok(());
         }
-        let path = PathBuf::from(text(self.window, FOLDER));
-        if !path.is_absolute() {
-            self.folder_expanded = checked(self.window, AS_DRIVE);
-            self.layout();
-            unsafe {
-                SetFocus(GetDlgItem(self.window, FOLDER));
-            }
-            return Err(Text::FolderRequired.into());
-        }
-        let previous = self.settings.clone();
-        let mut requested = previous.clone();
-        requested.folder = path;
-        requested.mode = if checked(self.window, AS_DRIVE) {
-            MountMode::Drive
-        } else {
-            MountMode::Folder
-        };
+        let mut requested = self.settings.clone();
         if let Some(letter) = text(self.window, LETTER).to_string_lossy().chars().next() {
             requested.letter = letter;
         }
@@ -552,7 +476,6 @@ impl App {
             .name("disk-sync".into())
             .spawn(move || {
                 let result = runtime::run_desktop(
-                    &previous,
                     requested,
                     &running,
                     || notices.send(Event::Connected),
@@ -563,7 +486,6 @@ impl App {
         self.cancel = Some(cancel);
         self.connecting = true;
         self.set_status(Text::Connecting);
-        self.folder_expanded = false;
         self.layout();
         Ok(())
     }
@@ -652,27 +574,10 @@ impl App {
 
     fn action(&mut self, action: i32) -> Result<()> {
         match action {
+            ABOUT => about::show(self.window, self.language)?,
             SHOW => tray::show(self.window),
             HIDE => tray::hide(self.window, self.tray.added, self.language),
             LANGUAGE => self.change_language()?,
-            AS_DRIVE => {
-                self.folder_expanded = false;
-                self.layout();
-            }
-            FOLDER_OPTIONS
-                if checked(self.window, AS_DRIVE)
-                    && self.cancel.is_none()
-                    && !self.signing
-                    && !self.quitting =>
-            {
-                self.folder_expanded = !self.folder_expanded;
-                self.layout();
-                if self.folder_expanded {
-                    unsafe {
-                        SetFocus(GetDlgItem(self.window, FOLDER));
-                    }
-                }
-            }
             AUTOSTART => {
                 if let Err(error) = runtime::gui_startup(checked(self.window, AUTOSTART)) {
                     check(self.window, AUTOSTART, runtime::gui_startup_enabled()?);
@@ -689,7 +594,7 @@ impl App {
                     &self.status_text(),
                     self.action_label(),
                     self.signed && !self.stopping() && !self.quitting,
-                    self.bound.then(|| self.open_label()),
+                    self.bound,
                 )?;
                 if selected != 0 {
                     post_action(self.window, selected);
@@ -706,26 +611,17 @@ impl App {
                 }
             }
             OPEN if self.bound => {
-                let path = if matches!(self.open_label(), Text::OpenDrive) {
-                    drive::Drive::path(self.settings.letter)
-                } else {
-                    self.settings.folder.clone()
-                };
-                shell_open(self.window, w!("explore"), path.as_os_str())?
-            }
-            FILE_STATUS if self.bound => {
-                shell_open(self.window, w!("explore"), self.settings.folder.as_os_str())?
+                shell_open(
+                    self.window,
+                    w!("explore"),
+                    drive::Drive::path(self.settings.letter).as_os_str(),
+                )?;
             }
             TOGGLE if self.signed && !self.stopping() && !self.quitting => {
                 if self.cancel.is_some() {
                     self.pause()?;
                 } else {
                     self.start()?;
-                }
-            }
-            BROWSE if self.cancel.is_none() && !self.signing => {
-                if let Some(path) = browse(self.window, self.language) {
-                    label(self.window, FOLDER, path);
                 }
             }
             REGISTER if !self.signed && !self.signing && self.project_client_id.is_none() => {
@@ -820,10 +716,7 @@ impl App {
                     self.cancel = None;
                     self.connecting = false;
                     self.settings = Settings::load()?;
-                    self.bound = cloud::binding(&self.settings.folder)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                    self.bound = false;
                     if paused {
                         self.settings.resume = false;
                         self.settings.save()?;
@@ -870,6 +763,64 @@ unsafe extern "system" fn dialog(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     1
 }
 
+fn existing_window(instance: &crate::instance::Instance) -> Option<HWND> {
+    let mut window = ptr::null_mut();
+    loop {
+        window = unsafe { FindWindowExW(ptr::null_mut(), window, w!("#32770"), ptr::null()) };
+        if window.is_null() {
+            return None;
+        }
+        if !unsafe { GetPropW(window, instance.window.as_ptr()) }.is_null() {
+            return Some(window);
+        }
+    }
+}
+
+pub(crate) fn stop_installed() -> Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::*;
+    let instance = crate::instance::Instance::profile()?;
+    if let Some(window) = existing_window(&instance) {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+        }
+        let raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, FALSE, pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let actual = std::path::PathBuf::from(OsString::from_wide(&path[..length as usize]));
+        let expected = std::env::current_exe()?.with_file_name("yadclient-gui.exe");
+        if actual != expected {
+            return Ok(());
+        }
+        post_action(window, EXIT);
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 90000) } != WAIT_OBJECT_0 {
+            return Err("The desktop client is still closing".into());
+        }
+    } else if instance.console_running()? {
+        runtime::stop_volume()?;
+        for _ in 0..900 {
+            if !instance.console_running()? {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        return Err("The console client is still closing".into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let startup = std::env::args_os()
         .nth(1)
@@ -880,17 +831,9 @@ fn run() -> Result<()> {
             return Ok(());
         }
         for _ in 0..40 {
-            let mut window = ptr::null_mut();
-            loop {
-                window =
-                    unsafe { FindWindowExW(ptr::null_mut(), window, w!("#32770"), ptr::null()) };
-                if window.is_null() {
-                    break;
-                }
-                if !unsafe { GetPropW(window, instance.window.as_ptr()) }.is_null() {
-                    post_action(window, SHOW);
-                    return Ok(());
-                }
+            if let Some(window) = existing_window(&instance) {
+                post_action(window, SHOW);
+                return Ok(());
             }
             if instance.console_running()? {
                 return Ok(());
@@ -922,7 +865,6 @@ fn run() -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let mut app = App::new(window, settings)?;
-    label(window, FOLDER, &app.settings.folder);
     unsafe {
         SendDlgItemMessageW(window, INPUT, EM_SETLIMITTEXT, 4096, 0);
     }

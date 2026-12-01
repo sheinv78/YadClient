@@ -1,0 +1,29 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Bundle Name="YadClient" Manufacturer="Vladimir Shein" Version="$(ProductVersion)"
+          UpgradeCode="F079CD24-1173-401B-9D24-40DB3297C4AF" IconSourceFile="assets/yadclient.ico">
+    <BootstrapperApplication>
+      <?if $(BundleCulture) = ru-RU ?>
+      <bal:WixStandardBootstrapperApplication LocalizationFile="installer/bundle.ru-RU.wxl" Theme="hyperlinkLicense" LogoFile="assets/yadclient.png"
+          LicenseUrl="https://github.com/sheinv78/YadClient/blob/main/LICENSE"
+          LaunchTarget="[LocalAppDataFolder]Programs\YadClient\yadclient-gui.exe"
+          SuppressOptionsUI="yes" ShowVersion="yes" />
+      <?else?>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LogoFile="assets/yadclient.png"
+          LicenseUrl="https://github.com/sheinv78/YadClient/blob/main/LICENSE"
+          LaunchTarget="[LocalAppDataFolder]Programs\YadClient\yadclient-gui.exe"
+          SuppressOptionsUI="yes" ShowVersion="yes" />
+      <?endif?>
+    </BootstrapperApplication>
+    <util:RegistrySearch Id="LegacyDriver" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WinFsp"
+                         Value="ImagePath" Variable="LegacyImage" Result="value" Bitness="always64" />
+    <util:RegistrySearch Id="ModernRuntime" Root="HKLM" Key="SOFTWARE\WinFsp" Value="SxsDir"
+                         Variable="SxsInstalled" Result="exists" Bitness="always32" />
+    <Chain>
+      <MsiPackage Id="WinFsp" SourceFile="$(WinFspMsi)" Compressed="yes" Permanent="yes" Visible="yes"
+                  InstallCondition='NOT SxsInstalled AND NOT (LegacyImage ~&gt;&lt; "disko\winfsp_x64.sys")' />
+      <MsiPackage Id="Client" SourceFile="$(ClientMsi)" Compressed="yes" ForcePerMachine="no" />
+    </Chain>
+  </Bundle>
+</Wix>

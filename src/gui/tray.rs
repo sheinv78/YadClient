@@ -1,4 +1,4 @@
-use super::{EXIT, FILE_STATUS, OPEN, SHOW, TOGGLE, TRAY_CALLBACK};
+use super::{ABOUT, EXIT, OPEN, SHOW, TOGGLE, TRAY_CALLBACK};
 use crate::{
     Result,
     i18n::{Language, Text},
@@ -79,35 +79,28 @@ impl Tray {
         status: &str,
         action: &str,
         enabled: bool,
-        open: Option<Text>,
+        open: bool,
     ) -> Result<i32> {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return Err(io::Error::last_os_error().into());
         }
         let toggle_flags = if enabled { MF_STRING } else { MF_GRAYED };
-        let open_flags = if open.is_some() { MF_STRING } else { MF_GRAYED };
+        let open_flags = if open { MF_STRING } else { MF_GRAYED };
         let summary = status.lines().next().unwrap_or(status).replace('&', "&&");
         let items = [
             (MF_GRAYED, 0, summary.as_str()),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, SHOW, language.text(Text::OpenApp)),
-            (
-                open_flags,
-                OPEN,
-                language.text(open.unwrap_or(Text::OpenFolder)),
-            ),
-            (MF_STRING, FILE_STATUS, language.text(Text::FileStatus)),
+            (open_flags, OPEN, language.text(Text::OpenDrive)),
             (toggle_flags, TOGGLE, action),
             (MF_SEPARATOR, 0, ""),
+            (MF_STRING, ABOUT, language.text(Text::About)),
             (MF_STRING, EXIT, language.text(Text::Exit)),
         ];
         let mut position = POINT { x: 0, y: 0 };
         unsafe {
             for (flags, id, label) in items {
-                if id == FILE_STATUS && !matches!(open, Some(Text::OpenDrive)) {
-                    continue;
-                }
                 AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
             }
             SetMenuDefaultItem(menu, SHOW as u32, 0);

@@ -108,6 +108,7 @@ try {
     $gui = Join-Path $installed 'yadclient-gui.exe'
     Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
     Assert-SameFile (Join-Path $binaries 'yadclient-gui.exe') $gui
+    Assert-SameFile (Join-Path $binaries 'WinFsp.msi') (Join-Path $installed 'WinFsp.msi')
     Assert-SameFile (Join-Path $root 'LICENSE') (Join-Path $installed 'LICENSE.txt')
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
     if (!(Test-Path -LiteralPath $shortcut) -or $link.TargetPath -ne $gui) { throw 'Invalid Start menu shortcut.' }

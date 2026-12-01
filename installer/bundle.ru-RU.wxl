@@ -1,0 +1,66 @@
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="ru-RU" Language="1049">
+  <String Id="Caption" Value="Установка [WixBundleName]" />
+  <String Id="Title" Value="[WixBundleName]" />
+  <String Id="CheckingForUpdatesLabel" Value="Проверка обновлений" />
+  <String Id="UpdateButton" Value="Обновить до версии [WixStdBAUpdateAvailable]" />
+  <String Id="InstallHeader" Value="Установка YadClient" />
+  <String Id="InstallMessage" Value="Мастер установит YadClient и при необходимости драйвер WinFsp для подключения Яндекс Диска в Проводнике." />
+  <String Id="InstallMessageOptions" Value="Выберите параметры установки или нажмите «Установить»." />
+  <String Id="InstallVersion" Value="Версия [WixBundleVersion]" />
+  <String Id="ConfirmCancelMessage" Value="Отменить установку?" />
+  <String Id="ExecuteUpgradeRelatedBundleMessage" Value="Предыдущая версия" />
+  <String Id="HelpHeader" Value="Справка по установке" />
+  <String Id="HelpText" Value="/install — установка, /repair — восстановление, /uninstall — удаление, /layout — распаковка. /quiet запускает установку в фоновом режиме. /norestart запрещает автоматическую перезагрузку. /log задаёт путь к журналу." />
+  <String Id="HelpCloseButton" Value="Закрыть" />
+  <String Id="InstallLicenseLinkText" Value="&lt;a href=&quot;#&quot;&gt;Условия лицензии&lt;/a&gt; [WixBundleName]" />
+  <String Id="InstallAcceptCheckbox" Value="Я принимаю условия лицензии" />
+  <String Id="InstallOptionsButton" Value="Параметры" />
+  <String Id="InstallInstallButton" Value="Установить" />
+  <String Id="InstallCancelButton" Value="Отмена" />
+  <String Id="OptionsHeader" Value="Параметры установки" />
+  <String Id="OptionsLocationLabel" Value="Папка установки" />
+  <String Id="OptionsBrowseButton" Value="Обзор" />
+  <String Id="OptionsOkButton" Value="ОК" />
+  <String Id="OptionsCancelButton" Value="Отмена" />
+  <String Id="ProgressHeader" Value="Установка" />
+  <String Id="ProgressLabel" Value="Компонент" />
+  <String Id="OverallProgressPackageText" Value="Подготовка…" />
+  <String Id="ProgressCancelButton" Value="Отмена" />
+  <String Id="ModifyHeader" Value="Изменение установки" />
+  <String Id="ModifyRepairButton" Value="Восстановить" />
+  <String Id="ModifyUninstallButton" Value="Удалить" />
+  <String Id="ModifyCancelButton" Value="Отмена" />
+  <String Id="SuccessHeader" Value="Готово" />
+  <String Id="SuccessCacheHeader" Value="Файлы сохранены" />
+  <String Id="SuccessInstallHeader" Value="Установка завершена" />
+  <String Id="SuccessLayoutHeader" Value="Файлы распакованы" />
+  <String Id="SuccessModifyHeader" Value="Изменения сохранены" />
+  <String Id="SuccessRepairHeader" Value="Восстановление завершено" />
+  <String Id="SuccessUninstallHeader" Value="Удаление завершено" />
+  <String Id="SuccessUnsafeUninstallHeader" Value="Удаление завершено" />
+  <String Id="SuccessLaunchButton" Value="Запустить YadClient" />
+  <String Id="SuccessRestartText" Value="Перезагрузите компьютер перед запуском программы." />
+  <String Id="SuccessUninstallRestartText" Value="Перезагрузите компьютер для завершения удаления." />
+  <String Id="SuccessRestartButton" Value="Перезагрузить" />
+  <String Id="SuccessCloseButton" Value="Закрыть" />
+  <String Id="FailureHeader" Value="Ошибка установки" />
+  <String Id="FailureCacheHeader" Value="Не удалось сохранить файлы" />
+  <String Id="FailureInstallHeader" Value="Не удалось установить программу" />
+  <String Id="FailureLayoutHeader" Value="Не удалось распаковать файлы" />
+  <String Id="FailureModifyHeader" Value="Не удалось изменить установку" />
+  <String Id="FailureRepairHeader" Value="Не удалось восстановить программу" />
+  <String Id="FailureUninstallHeader" Value="Не удалось удалить программу" />
+  <String Id="FailureUnsafeUninstallHeader" Value="Не удалось удалить программу" />
+  <String Id="FailureHyperlinkLogText" Value="Подробности ошибки доступны в &lt;a href=&quot;#&quot;&gt;журнале установки&lt;/a&gt;." />
+  <String Id="FailureRestartText" Value="Для завершения отката требуется перезагрузка." />
+  <String Id="FailureRestartButton" Value="Перезагрузить" />
+  <String Id="FailureCloseButton" Value="Закрыть" />
+  <String Id="FilesInUseTitle" Value="Открытые файлы" />
+  <String Id="FilesInUseLabel" Value="Файлы программы используют следующие приложения" />
+  <String Id="FilesInUseNetfxCloseRadioButton" Value="Закрыть приложения" />
+  <String Id="FilesInUseCloseRadioButton" Value="Закрыть приложения и попробовать перезапустить их" />
+  <String Id="FilesInUseDontCloseRadioButton" Value="Оставить приложения открытыми и перезагрузить компьютер позднее" />
+  <String Id="FilesInUseRetryButton" Value="Повторить" />
+  <String Id="FilesInUseIgnoreButton" Value="Пропустить" />
+  <String Id="FilesInUseExitButton" Value="Выйти" />
+</WixLocalization>

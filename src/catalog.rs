@@ -102,6 +102,51 @@ pub struct Sync {
     journal: Journal,
 }
 
+pub(crate) fn publish(disk: &Disk, op: &Upload, payload: &Path) -> Result<Resource> {
+    let target = disk.resource(&op.target)?;
+    let staged = disk.resource(&op.stage)?;
+    if let Some(staged) = &staged
+        && staged.md5.as_deref() != Some(&op.digest)
+    {
+        return Err("Staging name is occupied by different content".into());
+    }
+    if let Some(same) = target
+        .as_ref()
+        .filter(|r| r.md5.as_deref() == Some(&op.digest))
+    {
+        if staged.is_some() {
+            disk.trash(&op.stage, Some(&op.digest))?;
+        }
+        return Ok(same.clone());
+    }
+    let staged = match staged {
+        Some(r) => r,
+        None => {
+            disk.upload_new(&op.stage, File::open(payload)?)?;
+            disk.resource(&op.stage)?
+                .ok_or("Uploaded file is not visible yet")?
+        }
+    };
+    if staged.md5.as_deref() != Some(&op.digest) {
+        return Err("Uploaded file checksum is not confirmed".into());
+    }
+    if let Some(original) = target {
+        if op.base.is_none() || original.md5 != op.base {
+            return Ok(staged);
+        }
+        // Проверку MD5 при удалении делает сам сервер. Старое содержимое остаётся в корзине.
+        disk.trash(&op.target, op.base.as_deref())?;
+    }
+    disk.move_new(&op.stage, &op.target)?;
+    let saved = disk
+        .resource(&op.target)?
+        .ok_or("Published file is not visible yet")?;
+    if saved.md5.as_deref() != Some(&op.digest) {
+        return Err("Published file changed during upload".into());
+    }
+    Ok(saved)
+}
+
 fn join_remote(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
@@ -109,7 +154,7 @@ fn parent_of(key: &Path) -> &Path {
     key.parent().unwrap_or(Path::new(""))
 }
 
-fn conflict_name(key: &Path, language: Language) -> Result<String> {
+pub(crate) fn conflict_name(key: &Path, language: Language) -> Result<String> {
     let stem = key.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = key
         .extension()
@@ -281,56 +326,11 @@ impl Sync {
         self.finish_upload(disk)
     }
 
-    fn publish(&self, disk: &Disk, op: &Upload) -> Result<Resource> {
-        let target = disk.resource(&op.target)?;
-        let staged = disk.resource(&op.stage)?;
-        if let Some(staged) = &staged
-            && staged.md5.as_deref() != Some(&op.digest)
-        {
-            return Err("Staging name is occupied by different content".into());
-        }
-        if let Some(same) = target
-            .as_ref()
-            .filter(|r| r.md5.as_deref() == Some(&op.digest))
-        {
-            if staged.is_some() {
-                disk.trash(&op.stage, Some(&op.digest))?;
-            }
-            return Ok(same.clone());
-        }
-        let staged = match staged {
-            Some(r) => r,
-            None => {
-                disk.upload_new(&op.stage, File::open(self.journal.payload())?)?;
-                disk.resource(&op.stage)?
-                    .ok_or("Uploaded file is not visible yet")?
-            }
-        };
-        if staged.md5.as_deref() != Some(&op.digest) {
-            return Err("Uploaded file checksum is not confirmed".into());
-        }
-        if let Some(original) = target {
-            if op.base.is_none() || original.md5 != op.base {
-                return Ok(staged);
-            }
-            // Проверку MD5 при удалении делает сам сервер. Старое содержимое остаётся в корзине.
-            disk.trash(&op.target, op.base.as_deref())?;
-        }
-        disk.move_new(&op.stage, &op.target)?;
-        let saved = disk
-            .resource(&op.target)?
-            .ok_or("Published file is not visible yet")?;
-        if saved.md5.as_deref() != Some(&op.digest) {
-            return Err("Published file changed during upload".into());
-        }
-        Ok(saved)
-    }
-
     fn finish_upload(&mut self, disk: &Disk) -> Result<bool> {
         let Some(op) = self.journal.upload() else {
             return Ok(false);
         };
-        let saved = self.publish(disk, &op)?;
+        let saved = publish(disk, &op, &self.journal.payload())?;
         let conflict = saved.path != op.target;
         let key = if conflict {
             parent_of(&op.key).join(&saved.name)

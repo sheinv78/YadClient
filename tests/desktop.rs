@@ -115,6 +115,9 @@ fn title(window: HWND) -> String {
     String::from_utf16_lossy(&buffer[..length as usize])
 }
 
+const TITLE_RU: &str = concat!("YadClient — Яндекс Диск (", env!("CARGO_PKG_VERSION"), ")");
+const TITLE_EN: &str = concat!("YadClient — Yandex Disk (", env!("CARGO_PKG_VERSION"), ")");
+
 #[test]
 fn explorer_can_extract_the_icon_from_both_executables() {
     for executable in [
@@ -169,16 +172,12 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
             0
         );
     }
-    assert_eq!(field(window, 1001), folder.to_string_lossy());
     assert_eq!(
         unsafe { SendDlgItemMessageW(window, 1014, CB_GETCURSEL, 0, 0) },
         0
     );
     select_language(window, 1);
-    wait(
-        || title(window) == "YadClient — Яндекс Диск",
-        "Russian title",
-    );
+    wait(|| title(window) == TITLE_RU, "Russian title");
     let bundled = option_env!("YADCLIENT_CLIENT_ID").is_some_and(|id| !id.trim().is_empty());
     if bundled {
         assert_eq!(field(window, 1005), "Войти через Яндекс");
@@ -198,47 +197,39 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         || field(window, 1003) == "Yandex application client ID",
         "English sign-in form",
     );
-    assert_eq!(title(window), "YadClient — Yandex Disk");
-    assert_eq!(field(window, 1001), folder.to_string_lossy());
+    assert_eq!(title(window), TITLE_EN);
     assert_eq!(field(window, 1004), "sample-client-id");
     assert_eq!(
         field(window, 1009),
-        "Sign in to Yandex to connect a folder."
+        "Sign in to Yandex to connect your drive."
     );
     assert_eq!(field(window, 1012), "Exit");
-    assert_eq!(field(window, 1016), "Mount as a drive");
+    assert_eq!(field(window, 1016), "Drive letter");
     assert_eq!(field(window, 1018), "Start when I sign in to Windows");
-    assert_eq!(
-        unsafe { SendDlgItemMessageW(window, 1016, BM_GETCHECK, 0, 0) },
-        0
-    );
-    let visible = |id| unsafe { IsWindowVisible(GetDlgItem(window, id)) != 0 };
-    let click = |id| unsafe { SendDlgItemMessageW(window, id, BM_CLICK, 0, 0) };
-    assert!(visible(1001) && visible(1002) && visible(1015));
-    assert!(!visible(1017) && !visible(1019));
-    click(1016);
-    wait(|| visible(1019), "drive options");
-    assert!(visible(1017));
-    assert!(!visible(1001) && !visible(1002) && !visible(1015));
-    assert_eq!(field(window, 1019), "Working folder…");
-    click(1019);
-    wait(|| visible(1001), "working folder editor");
-    assert_eq!(field(window, 1001), folder.to_string_lossy());
-    select_language(window, 1);
-    wait(
-        || field(window, 1019) == "Скрыть путь",
-        "translated folder options",
-    );
-    click(1019);
-    wait(|| !visible(1001), "collapsed folder editor");
-    click(1016);
-    wait(|| visible(1001) && !visible(1019), "folder mode");
-    assert_eq!(field(window, 1001), folder.to_string_lossy());
-    select_language(window, 2);
-    wait(
-        || title(window) == "YadClient — Yandex Disk",
-        "English title",
-    );
+    assert!(unsafe { GetDlgItem(window, 1001) }.is_null());
+    assert_ne!(unsafe { IsWindowVisible(GetDlgItem(window, 1017)) }, 0);
+    for (index, expected) in [(1, "О программе"), (2, "About")] {
+        select_language(window, index);
+        wait(
+            || field(window, 1025) == expected,
+            "translated About button",
+        );
+        unsafe {
+            PostMessageW(window, WM_APP + 1, 1025, 0);
+        }
+        let mut about = ptr::null_mut();
+        wait(
+            || {
+                about = find_window(pid);
+                !about.is_null() && about != window && title(about) == expected
+            },
+            "About dialog",
+        );
+        unsafe {
+            PostMessageW(about, WM_CLOSE, 0, 0);
+        }
+        wait(|| unsafe { IsWindow(about) } == 0, "About dialog closed");
+    }
     let mut identifier: NOTIFYICONIDENTIFIER = unsafe { mem::zeroed() };
     identifier.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
     identifier.hWnd = window;
@@ -272,10 +263,7 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         "browser form",
     );
     select_language(window, 2);
-    wait(
-        || title(window) == "YadClient — Yandex Disk",
-        "English before hiding",
-    );
+    wait(|| title(window) == TITLE_EN, "English before hiding");
     unsafe {
         PostMessageW(window, WM_CLOSE, 0, 0);
     }
@@ -286,18 +274,17 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     fs::copy(env!("CARGO_BIN_EXE_yadclient-gui"), &copy)?;
     let mut second = launch_at(&copy, &profile, None, false)?;
     let mut automatic = launch_mode(&profile, None, true)?;
-    let alternative = profile.join("another folder");
+    let alternative = "R:";
     for action in ["run", "serve", "background"] {
         let output = Command::new(env!("CARGO_BIN_EXE_yadclient"))
             .env("LOCALAPPDATA", &profile)
             .env("YADISK_TOKEN", "")
             .arg(action)
-            .arg(&alternative)
+            .arg(alternative)
             .output()?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("YadClient is already running"));
     }
-    assert!(!alternative.exists());
     assert!(automatic.0.wait()?.success());
     wait(
         || second.0.try_wait().unwrap().is_some_and(|s| s.success()),
@@ -328,7 +315,8 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     let menu = unsafe { SendMessageW(popup, MN_GETHMENU, 0, 0) } as HMENU;
     for (command, expected) in [
         (1021, "Open YadClient"),
-        (1011, "Open folder"),
+        (1011, "Open drive"),
+        (1025, "About"),
         (1012, "Exit"),
     ] {
         let mut label = [0; 128];
@@ -384,8 +372,7 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         || unsafe { IsWindowVisible(restored) } != 0,
         "show the existing startup window",
     );
-    assert_eq!(title(restored), "YadClient — Yandex Disk");
-    assert_eq!(field(restored, 1001), folder.to_string_lossy());
+    assert_eq!(title(restored), TITLE_EN);
     assert_eq!(field(restored, 1005), "Sign in with Yandex");
     for id in [1003, 1004, 1006] {
         assert_eq!(unsafe { IsWindowVisible(GetDlgItem(restored, id)) }, 0);
@@ -444,10 +431,9 @@ fn concurrent_background_commands_start_one_provider() -> io::Result<()> {
     fs::create_dir_all(&parent)?;
     let profile = parent.join(format!("console-{}-{unique}", std::process::id()));
     fs::create_dir(&profile)?;
-    let folders = [profile.join("first"), profile.join("second")];
     let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?;
     let proxy = format!("http://{endpoint}");
-    let command = |action: &str, path: &Path| {
+    let command = |action: &str, letter: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_yadclient"));
         cmd.env("USERPROFILE", &profile)
             .env("LOCALAPPDATA", &profile)
@@ -457,23 +443,19 @@ fn concurrent_background_commands_start_one_provider() -> io::Result<()> {
             .env("ALL_PROXY", &proxy)
             .env("NO_PROXY", "")
             .arg(action)
-            .arg(path)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(letter) = letter {
+            cmd.arg(letter);
+        }
         cmd
     };
-    let mut a = command("background", &folders[0]).spawn()?;
-    let mut b = command("background", &folders[1]).spawn()?;
+    let mut a = command("background", Some("R:")).spawn()?;
+    let mut b = command("background", Some("S:")).spawn()?;
     let results = [a.wait()?.success(), b.wait()?.success()];
-    let active = folders
-        .iter()
-        .position(|f| f.is_dir())
-        .expect("One active folder");
     // Завершаем тестовый процесс также при ошибке проверки.
     let checks = std::panic::catch_unwind(|| -> io::Result<()> {
         assert_ne!(results[0], results[1]);
-        assert!(results[active]);
-        assert!(!folders[1 - active].exists());
         let mut startup = launch_mode(&profile, None, true)?;
         let mut manual = launch(&profile, None)?;
         for app in [&mut startup, &mut manual] {
@@ -482,18 +464,14 @@ fn concurrent_background_commands_start_one_provider() -> io::Result<()> {
                 "GUI yields to the console provider",
             );
         }
-        assert!(!command("run", &folders[1 - active]).status()?.success());
+        assert!(!command("run", Some("T:")).status()?.success());
         Ok(())
     });
-    for folder in &folders {
-        if folder.is_dir() {
-            assert!(command("stop", folder).status()?.success());
-            wait(
-                || !command("stop", folder).status().unwrap().success(),
-                "background provider exited",
-            );
-        }
-    }
+    assert!(command("stop", None).status()?.success());
+    wait(
+        || !command("stop", None).status().unwrap().success(),
+        "background provider exited",
+    );
     checks.unwrap()?;
     assert_eq!(
         fs::canonicalize(&profile)?.parent(),

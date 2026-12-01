@@ -98,6 +98,28 @@ fn owner() -> Result<String> {
     Ok(format!("YadClient-{:016x}", hash.finish()))
 }
 
+pub(crate) struct Decoration {
+    letter: char,
+    owner: String,
+}
+impl Decoration {
+    pub fn new(letter: char, label: &str) -> Result<Self> {
+        let decoration = Self {
+            letter,
+            owner: format!("{}-{letter}", owner()?),
+        };
+        appearance::install(letter, &decoration.owner, label)?;
+        Ok(decoration)
+    }
+}
+impl Drop for Decoration {
+    fn drop(&mut self) {
+        if let Err(error) = appearance::restore(self.letter, &self.owner) {
+            eprintln!("Cannot restore drive appearance: {error}");
+        }
+    }
+}
+
 pub struct Drive {
     letter: char,
     device: String,

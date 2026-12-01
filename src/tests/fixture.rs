@@ -188,7 +188,7 @@ fn respond(
             }
         }
         "/v1/disk" => {
-            json!({"user":{"uid":state.account,"login":"drive.test","display_name":"Drive Test"}})
+            json!({"user":{"uid":state.account,"login":"drive.test","display_name":"Drive Test"},"total_space":1_000_000_000_u64,"used_space":200_000_u64})
         }
         "/v1/disk/operations/transfer"
         | "/v1/disk/operations/move"
