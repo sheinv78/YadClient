@@ -5,6 +5,88 @@ use crate::tests::{
 };
 
 #[test]
+fn explorer_defers_remote_mp3_properties_until_the_track_is_cached() -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    let server = Server::new();
+    let storage = TestRoot::new();
+    {
+        let mut state = server.state.lock().unwrap();
+        state
+            .files
+            .insert("disk:/track.MP3".into(), Some(vec![42; 600_000]));
+        state
+            .files
+            .insert("disk:/cover.jpg".into(), Some(vec![7; 10]));
+    }
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let path = Path::new("track.MP3");
+    let node = volume.lookup(path).unwrap();
+    let recalls = |node: &Node| {
+        volume.info(&node.lock().unwrap()).unwrap().attributes
+            & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            != 0
+    };
+    assert!(recalls(&node));
+    assert!(!recalls(&volume.lookup(Path::new("cover.jpg")).unwrap()));
+    assert_eq!(server.state.lock().unwrap().downloads, 0);
+    let mut byte = [0];
+    assert_eq!(volume.read(&node, 0, &mut byte), Ok(1));
+    assert!(recalls(&node));
+    assert_eq!(volume.read(&node, 599_999, &mut byte), Ok(1));
+    assert_eq!(byte, [42]);
+    assert!(!recalls(&node));
+    assert!(volume.audio_updates.lock().unwrap().contains_key(path));
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/track.MP3".into(), Some(vec![43; 600_000]));
+    volume.namespace.lock().unwrap().invalidate("");
+    assert!(recalls(&volume.lookup(path).unwrap()));
+    Ok(())
+}
+
+#[test]
+fn a_slow_first_listing_leaves_cached_folders_responsive_and_shares_the_request() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    drop(volume.directory(Path::new(""), true).unwrap());
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let before = {
+        let mut state = server.state.lock().unwrap();
+        state.listing_gate = Some((started, gate));
+        state.requests
+    };
+    std::thread::scope(|scope| {
+        let open = || drop(volume.directory(Path::new("Архив"), true).unwrap());
+        scope.spawn(open);
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        scope.spawn(open);
+        let (done, ready) = std::sync::mpsc::channel();
+        let volume = &volume;
+        scope.spawn(move || {
+            volume.lookup(Path::new("untouched.txt")).unwrap();
+            done.send(()).unwrap();
+        });
+        let cached = ready.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        cached.unwrap();
+    });
+    assert_eq!(server.state.lock().unwrap().requests - before, 1);
+    {
+        let mut ns = volume.namespace.lock().unwrap();
+        ns.listed.get_mut("").unwrap().checked = Instant::now() - MAX_DIRECTORY_AGE;
+    }
+    volume.lookup(Path::new("untouched.txt")).unwrap();
+    assert!(volume.namespace.lock().unwrap().listed[""].refresh_requested);
+    assert_eq!(server.state.lock().unwrap().requests - before, 1);
+    Ok(())
+}
+
+#[test]
 fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();
@@ -17,9 +99,7 @@ fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -
         state.files.insert(remote.into(), Some(bytes.clone()));
     }
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let node = volume
-        .lookup(&mut volume.namespace.lock().unwrap(), photo)
-        .unwrap();
+    let node = volume.lookup(photo).unwrap();
     let before = server.state.lock().unwrap().requests;
     let mut buffer = vec![0; 4096];
     for offset in [0, 512, 16_384] {
@@ -37,9 +117,7 @@ fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -
         assert_eq!(buffer, bytes[offset..offset + 4096]);
     }
     let fresh = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let old = fresh
-        .lookup(&mut fresh.namespace.lock().unwrap(), photo)
-        .unwrap();
+    let old = fresh.lookup(photo).unwrap();
     {
         let mut state = server.state.lock().unwrap();
         state.expired_links = false;
@@ -55,11 +133,7 @@ fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> 
     let storage = TestRoot::new();
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
     let path = PathBuf::from("Архив").join(LEAF);
-    let lookup = || {
-        volume
-            .lookup(&mut volume.namespace.lock().unwrap(), &path)
-            .unwrap()
-    };
+    let lookup = || volume.lookup(&path).unwrap();
     let file = lookup();
     let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
     let before = server.state.lock().unwrap().requests;
@@ -108,8 +182,8 @@ fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> 
         .unwrap()
         .checked = Instant::now() - DIRECTORY_REFRESH;
     let requests = server.state.lock().unwrap().requests;
-    volume.list(&mut ns, path.parent().unwrap()).unwrap();
     drop(ns);
+    drop(volume.directory(path.parent().unwrap(), true).unwrap());
     assert_eq!(server.state.lock().unwrap().requests, requests);
     assert_eq!(
         volume.refresh_requested_directory().as_deref(),
@@ -136,12 +210,7 @@ fn sequential_reads_share_ranges_without_downloading_the_whole_file_on_open() ->
         .files
         .insert(FILE.into(), Some(expected.clone()));
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let file = volume
-        .lookup(
-            &mut volume.namespace.lock().unwrap(),
-            &PathBuf::from("Архив").join(LEAF),
-        )
-        .unwrap();
+    let file = volume.lookup(&PathBuf::from("Архив").join(LEAF)).unwrap();
     let before = server.state.lock().unwrap().requests;
     let mut buffer = vec![0; 65536];
     for (index, chunk) in expected.chunks(buffer.len()).enumerate() {

@@ -38,6 +38,26 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
         let check = (|| -> Result<()> {
             mounted.recv_timeout(Duration::from_secs(20))?;
             if pass == 0 {
+                let _ = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
+                let (started, waiting) = std::sync::mpsc::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                server.state.lock().unwrap().listing_gate = Some((started, gate));
+                std::thread::scope(|scope| -> Result<()> {
+                    let dir = root.join("Архив");
+                    let slow =
+                        scope.spawn(move || fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>());
+                    waiting.recv_timeout(Duration::from_secs(3))?;
+                    let (done, ready) = std::sync::mpsc::channel();
+                    let sibling = root.join("uncached-probe.txt");
+                    scope.spawn(move || {
+                        let _ = done.send(sibling.try_exists());
+                    });
+                    let response = ready.recv_timeout(Duration::from_secs(2));
+                    release.send(())?;
+                    assert!(!response??);
+                    slow.join().unwrap()?;
+                    Ok(())
+                })?;
                 let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
                 assert_eq!(fs::read(root.join("Архив").join(LEAF))?, expected);
                 fs::write(root.join("write.txt"), b"a document")?;

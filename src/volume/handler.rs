@@ -30,6 +30,11 @@ impl Volume {
         Ok(FileInfo {
             attributes: if e.is_dir() {
                 FILE_ATTRIBUTE_DIRECTORY
+            } else if e.remote_audio()
+                && size > 0
+                && !self.reads.contains_entire_mp3(&e.resource.identity(), size)
+            {
+                FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
             } else {
                 FILE_ATTRIBUTE_ARCHIVE
             },
@@ -69,7 +74,7 @@ impl Volume {
         e.deleted = true;
         e.pending = None;
         ns.nodes.remove(&key(&e.key));
-        ns.listed.clear();
+        ns.invalidate_all();
         Ok(())
     }
 }
@@ -82,12 +87,12 @@ impl Volume {
         flags: u32,
     ) -> OperationResult<(Node, FileInfo)> {
         let path = path(name)?;
-        let mut ns = self.namespace.lock().unwrap();
-        let node = match self.lookup(&mut ns, &path) {
+        let mut ns = self.parent_directory(&path, !create)?;
+        let node = match ns.lookup(&path) {
             Ok(node) if !create => node,
             Ok(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) if create => {
-                let parent = self.lookup(&mut ns, path.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
+                let parent = ns.lookup(path.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
                 let parent = parent.lock().unwrap();
                 if !parent.is_dir() {
                     return Err(STATUS_NOT_A_DIRECTORY);
@@ -108,7 +113,7 @@ impl Volume {
                     e.stage(self, false)?;
                 }
                 let node = Arc::new(Mutex::new(e));
-                ns.listed.remove(&key(&parent.key));
+                ns.invalidate(&key(&parent.key));
                 ns.nodes.insert(key(&path), node.clone());
                 node
             }
@@ -146,11 +151,21 @@ impl Volume {
             let id = e.resource.identity();
             let versioned = e.resource.md5.as_ref().is_some_and(|s| !s.is_empty())
                 || e.resource.revision.is_some();
+            let unavailable_audio =
+                e.remote_audio() && versioned && !self.reads.contains_entire_mp3(&id, length);
             drop(e);
             if versioned && !id.version.is_empty() {
                 self.reads
                     .read(&self.disk, &id, length, offset as u64, &mut out[..count])
                     .map_err(status)?;
+                if unavailable_audio && self.reads.contains_entire_mp3(&id, length) {
+                    let path = node.lock().unwrap().key.clone();
+                    self.audio_updates
+                        .lock()
+                        .unwrap()
+                        .entry(path)
+                        .or_insert_with(Instant::now);
+                }
             } else {
                 self.disk
                     .open_range(&id, length as i64, offset, offset + count as i64)
@@ -213,12 +228,11 @@ impl Volume {
         if !node.lock().unwrap().is_dir() {
             return Ok(());
         }
-        let mut ns = self.namespace.lock().unwrap();
         let parent = node.lock().unwrap().key.clone();
         if parent.as_os_str().is_empty() {
             return Err(STATUS_ACCESS_DENIED);
         }
-        self.list(&mut ns, &parent)?;
+        let ns = self.directory(&parent, false)?;
         if ns
             .nodes
             .values()
@@ -231,8 +245,8 @@ impl Volume {
     }
     pub(super) fn rename(&self, node: &Node, dest: &U16CStr, replace: bool) -> OperationResult<()> {
         let dest = path(dest)?;
-        let mut ns = self.namespace.lock().unwrap();
-        let parent = self.lookup(&mut ns, dest.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
+        let mut ns = self.parent_directory(&dest, false)?;
+        let parent = ns.lookup(dest.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
         let leaf = dest
             .file_name()
             .and_then(|s| s.to_str())
@@ -242,7 +256,7 @@ impl Volume {
             parent.lock().unwrap().resource.path.trim_end_matches('/'),
             leaf
         );
-        let previous = match self.lookup(&mut ns, &dest) {
+        let previous = match ns.lookup(&dest) {
             Ok(node) => Some(node),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => None,
             Err(e) => return Err(e),
@@ -313,7 +327,7 @@ impl Volume {
             e.resource.name = e.resource.path.rsplit('/').next().unwrap().into();
             ns.nodes.insert(key(&e.key), node.clone());
         }
-        ns.listed.clear();
+        ns.invalidate_all();
         Ok(())
     }
 }

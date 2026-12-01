@@ -80,7 +80,7 @@ fn operation(f: impl FnOnce() -> OperationResult<()>) -> i32 {
 extern "C" fn yad_lookup(v: &Volume, name: *const u16, attrs: &mut u32) -> i32 {
     operation(|| {
         let path = path(unsafe { U16CStr::from_ptr_str(name) })?;
-        let node = v.lookup(&mut v.namespace.lock().unwrap(), &path)?;
+        let node = v.lookup(&path)?;
         *attrs = v.info(&node.lock().unwrap())?.attributes;
         Ok(())
     })
@@ -220,26 +220,26 @@ extern "C" fn yad_space(v: &Volume, total: &mut u64, free: &mut u64) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *mut c_void) -> i32 {
     operation(|| {
-        let mut ns = v.namespace.lock().unwrap();
         let parent = node.lock().unwrap().key.clone();
-        v.list(&mut ns, &parent)?;
+        let ns = v.directory(&parent, true)?;
         let mut entries = std::collections::BTreeMap::new();
         if let Some(up) = parent.parent() {
-            entries.insert(".".to_owned(), (".".to_owned(), node.clone()));
-            entries.insert("..".to_owned(), ("..".to_owned(), v.lookup(&mut ns, up)?));
+            entries.insert(".".to_owned(), node.clone());
+            entries.insert("..".to_owned(), ns.lookup(up)?);
         }
         let parent_index = key(&parent);
         for (index, child) in &ns.nodes {
             if Path::new(index).parent() != Some(Path::new(&parent_index)) {
                 continue;
             }
-            let e = child.lock().unwrap();
-            if e.deleted {
-                continue;
-            }
-            let name = e.key.file_name().unwrap().to_string_lossy().into_owned();
-            entries.insert(name.to_uppercase(), (name, child.clone()));
+            let name = Path::new(index)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            entries.insert(name, child.clone());
         }
+        drop(ns);
         let after = if marker.is_null() {
             String::new()
         } else {
@@ -247,11 +247,24 @@ extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *
                 .to_string_lossy()
                 .to_uppercase()
         };
-        for (_, (name, child)) in
+        for (index, child) in
             entries.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
         {
+            let entry = child.lock().unwrap();
+            if entry.deleted {
+                continue;
+            }
+            let name = if index == "." || index == ".." {
+                index.as_str()
+            } else {
+                entry
+                    .key
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(STATUS_OBJECT_NAME_INVALID)?
+            };
             let name: Vec<_> = name.encode_utf16().collect();
-            let info = v.info(&child.lock().unwrap())?;
+            let info = v.info(&entry)?;
             if unsafe { yad_fill(page, name.as_ptr(), name.len() as u16, &info) } == 0 {
                 return Err(STATUS_BUFFER_OVERFLOW);
             }

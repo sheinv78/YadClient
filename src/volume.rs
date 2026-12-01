@@ -20,7 +20,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime},
 };
 use widestring::{U16CStr, U16CString};
@@ -101,6 +101,21 @@ impl Entry {
             deleted: false,
         }
     }
+    fn remote_audio(&self) -> bool {
+        self.pending.is_none()
+            && (self
+                .resource
+                .md5
+                .as_ref()
+                .is_some_and(|md5| !md5.is_empty())
+                || self.resource.revision.is_some())
+            && !self.is_dir()
+            && self
+                .key
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+    }
+
     fn is_dir(&self) -> bool {
         self.resource.kind == Kind::Dir
     }
@@ -149,6 +164,38 @@ impl Entry {
 struct Namespace {
     nodes: Table,
     listed: HashMap<String, Listing>,
+    loading: HashMap<String, Arc<()>>,
+    failures: HashMap<String, (Instant, i32)>,
+}
+
+impl Namespace {
+    fn lookup(&self, path: &Path) -> OperationResult<Node> {
+        self.nodes
+            .get(&key(path))
+            .filter(|n| !n.lock().unwrap().deleted)
+            .cloned()
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+
+    fn cached(&mut self, index: &str, browsing: bool) -> bool {
+        self.listed.get_mut(index).is_some_and(|listing| {
+            let age = listing.checked.elapsed();
+            listing.refresh_requested |= age >= DIRECTORY_REFRESH;
+            browsing || age < MAX_DIRECTORY_AGE
+        })
+    }
+
+    fn invalidate(&mut self, index: &str) {
+        self.listed.remove(index);
+        self.loading.remove(index);
+        self.failures.remove(index);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.listed.clear();
+        self.loading.clear();
+        self.failures.clear();
+    }
 }
 
 struct Listing {
@@ -162,8 +209,10 @@ pub(crate) struct Volume {
     serial: u32,
     spool: PathBuf,
     reads: cache::ReadCache,
+    audio_updates: Mutex<HashMap<PathBuf, Instant>>,
     space: Mutex<Option<(Instant, (u64, u64))>>,
     namespace: Mutex<Namespace>,
+    directory_ready: Condvar,
     open_files: Mutex<HashMap<usize, Box<Node>>>,
 }
 
@@ -190,57 +239,95 @@ impl Volume {
             disk,
             spool,
             reads: cache::ReadCache::new(storage),
+            audio_updates: Mutex::default(),
             space: Mutex::new(None),
             serial: hash(account) as u32,
             label: U16CString::from_str(label)?,
             open_files: Mutex::new(HashMap::new()),
+            directory_ready: Condvar::new(),
             namespace: Mutex::new(Namespace {
                 nodes,
                 listed: HashMap::new(),
+                loading: HashMap::new(),
+                failures: HashMap::new(),
             }),
         })
     }
 
-    fn lookup(&self, ns: &mut Namespace, path: &Path) -> OperationResult<Node> {
-        if let Some(parent) = path.parent() {
-            self.list(ns, parent)?;
-        }
-        ns.nodes
-            .get(&key(path))
-            .filter(|n| !n.lock().unwrap().deleted)
-            .cloned()
-            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+    fn lookup(&self, path: &Path) -> OperationResult<Node> {
+        self.parent_directory(path, true)?.lookup(path)
     }
 
-    fn list(&self, ns: &mut Namespace, path: &Path) -> OperationResult<()> {
+    fn parent_directory(
+        &self,
+        path: &Path,
+        browsing: bool,
+    ) -> OperationResult<MutexGuard<'_, Namespace>> {
+        match path.parent() {
+            Some(parent) => self.directory(parent, browsing),
+            None => Ok(self.namespace.lock().unwrap()),
+        }
+    }
+
+    fn directory(&self, path: &Path, browsing: bool) -> OperationResult<MutexGuard<'_, Namespace>> {
         let index = key(path);
-        if let Some(listing) = ns.listed.get_mut(&index) {
-            let age = listing.checked.elapsed();
-            if age < MAX_DIRECTORY_AGE {
-                listing.refresh_requested |= age >= DIRECTORY_REFRESH;
-                return Ok(());
+        loop {
+            let mut ns = self.namespace.lock().unwrap();
+            if ns.cached(&index, browsing) {
+                return Ok(ns);
             }
-        }
-        let dir = self.lookup(ns, path)?;
-        let dir = dir.lock().unwrap();
-        if !dir.is_dir() {
-            return Err(STATUS_NOT_A_DIRECTORY);
-        }
-        let base = dir.key.clone();
-        let remote = dir.resource.path.clone();
-        drop(dir);
-        let resources = match self.disk.list(&remote) {
-            Ok(r) => r,
-            Err(error) => {
-                if let Some(previous) = ns.listed.get_mut(&index) {
-                    previous.checked = Instant::now();
-                    return Ok(());
+            drop(ns);
+            let mut ns = self.parent_directory(path, browsing)?;
+            if ns.cached(&index, browsing) {
+                return Ok(ns);
+            }
+            if let Some((when, status)) = ns.failures.get(&index)
+                && when.elapsed() < Duration::from_secs(2)
+            {
+                return Err(*status);
+            }
+            if ns.loading.contains_key(&index) {
+                drop(self.directory_ready.wait(ns).unwrap());
+                continue;
+            }
+            let node = ns.lookup(path)?;
+            let dir = node.lock().unwrap();
+            if !dir.is_dir() {
+                return Err(STATUS_NOT_A_DIRECTORY);
+            }
+            let (base, remote) = (dir.key.clone(), dir.resource.path.clone());
+            drop(dir);
+            let ticket = Arc::new(());
+            ns.loading.insert(index.clone(), ticket.clone());
+            drop(ns);
+
+            let response = self.disk.list(&remote);
+            let mut ns = self.namespace.lock().unwrap();
+            self.directory_ready.notify_all();
+            // При переименовании или локальном изменении каталога старый ответ уже недействителен.
+            if !ns
+                .loading
+                .get(&index)
+                .is_some_and(|active| Arc::ptr_eq(active, &ticket))
+            {
+                continue;
+            }
+            ns.loading.remove(&index);
+            match response {
+                Ok(resources) => {
+                    Self::apply_listing(&mut ns, index, &base, resources);
                 }
-                return Err(status(error));
+                Err(error) => {
+                    let Some(previous) = ns.listed.get_mut(&index) else {
+                        let error = status(error);
+                        ns.failures.insert(index, (Instant::now(), error));
+                        return Err(error);
+                    };
+                    previous.checked = Instant::now();
+                }
             }
-        };
-        Self::apply_listing(ns, index, &base, resources);
-        Ok(())
+            return Ok(ns);
+        }
     }
 
     fn apply_listing(
@@ -285,12 +372,16 @@ impl Volume {
             keep
         });
         if !removed_dirs.is_empty() {
-            ns.listed.retain(|dir, _| {
+            let keep = |dir: &str| {
                 !removed_dirs
                     .iter()
                     .any(|removed| Path::new(dir).starts_with(removed))
-            });
+            };
+            ns.listed.retain(|dir, _| keep(dir));
+            ns.loading.retain(|dir, _| keep(dir));
+            ns.failures.retain(|dir, _| keep(dir));
         }
+        ns.failures.remove(&index);
         ns.listed.insert(
             index,
             Listing {
@@ -333,6 +424,31 @@ impl Volume {
         None
     }
 
+    fn notify_cached_audio(&self, letter: char) {
+        use windows_sys::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
+        let ready: Vec<_> = self
+            .audio_updates
+            .lock()
+            .unwrap()
+            .extract_if(|_, since| {
+                // До истечения секундного кэша атрибутов WinFsp оболочка ещё увидит прежнее состояние.
+                since.elapsed() >= Duration::from_secs(1)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        for path in ready {
+            let path = crate::wide(crate::drive::Drive::path(letter).join(path));
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_UPDATEITEM as i32,
+                    SHCNF_PATHW,
+                    path.as_ptr().cast(),
+                    std::ptr::null(),
+                )
+            };
+        }
+    }
+
     fn space(&self) -> Result<(u64, u64)> {
         let mut cached = self.space.lock().unwrap();
         if let Some((checked, space)) = *cached
@@ -372,7 +488,7 @@ impl Volume {
         if !changed.is_empty() {
             let mut ns = self.namespace.lock().unwrap();
             for parent in changed {
-                ns.listed.remove(&parent);
+                ns.invalidate(&parent);
             }
         }
         result
@@ -420,6 +536,7 @@ impl Volume {
                 if stop() {
                     break;
                 }
+                self.notify_cached_audio(letter);
                 if let Some(folder) = self.refresh_requested_directory() {
                     use windows_sys::Win32::UI::Shell::{
                         SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify,

@@ -153,6 +153,20 @@ impl ReadCache {
         }
     }
 
+    pub fn contains_entire_mp3(&self, file: &Identity, size: u64) -> bool {
+        let needed = size.div_ceil(BLOCK_SIZE);
+        if needed == 0 || needed > SLOTS as u64 {
+            return false;
+        }
+        let slots = self.slots.lock().unwrap();
+        slots
+            .recent
+            .iter()
+            .filter(|(block, _)| block.size == size && block.file == *file)
+            .count() as u64
+            == needed
+    }
+
     pub fn read(
         &self,
         disk: &Disk,

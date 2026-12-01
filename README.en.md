@@ -6,7 +6,7 @@ YadClient mounts Yandex Disk as a drive letter in Windows Explorer. Open cloud f
 
 ## Installation
 
-1. Run `YadClient-0.3.3-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.3/YadClient-0.3.3-x64-en-US.exe)
+1. Run `YadClient-0.3.4-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.4/YadClient-0.3.4-x64-en-US.exe)
 2. Select **Launch** on the final screen, then **Sign in with Yandex**. Approve access in the browser. The release includes the application ClientID and saves the token in Windows Credential Manager.
 3. Choose a free drive letter and select **Connect**. Enable **Start when I sign in to Windows** to reconnect on logon.
 
@@ -29,6 +29,8 @@ Reading a JPEG, TIFF or HEIF header fetches up to 64 KiB. Other formats use an i
 Measurements were taken on the same Windows 11 PC in separate runs. YadClient figures are medians of 13 samples with the drive connected after a file upload. Yandex Disk figures include its crashpad_handler child. Other applications can share the same resident Windows pages.
 
 ## File transfers
+
+When you browse an MP3 folder, Explorer shows file names and sizes first. Duration and tags become available once the entire track is in the read cache. You can open or copy any track immediately.
 
 On the same PC, reading a 512 KiB file through the mounted drive took 1.67 s on the first open after upload and 7–10 ms on repeat opens. An 8 MiB file took 8.17 s and 19 ms respectively. The measurement includes opening the file, reading all bytes and checking its contents. First-read times depend on the connection to Yandex.
 

@@ -25,6 +25,7 @@ pub struct State {
     pub listing_links: bool,
     pub expired_links: bool,
     pub fail_listing: bool,
+    pub listing_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
     pub async_writes: bool,
     pub completed_operations: usize,
@@ -65,6 +66,7 @@ impl Server {
             listing_links: false,
             expired_links: false,
             fail_listing: false,
+            listing_gate: None,
             fail_move: false,
             async_writes: false,
             completed_operations: 0,
@@ -301,6 +303,10 @@ fn respond(
         "/v1/disk/resources" if pairs.contains_key("offset") => {
             if state.fail_listing {
                 return send(stream, "503 Unavailable", "", b"");
+            }
+            if let Some((started, release)) = state.listing_gate.take() {
+                let _ = started.send(());
+                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
             }
             let offset = pairs["offset"].parse::<usize>().unwrap();
             state.pages.push(offset);
