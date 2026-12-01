@@ -6,36 +6,9 @@ YadClient connects Yandex Disk to a separate folder in Windows File Explorer. Yo
 
 ## Why YadClient?
 
-I wanted to choose my Yandex Disk folder, edit files directly from File Explorer and leave sync running all day. The goals are low idle memory use, quick access to cached files and on-demand downloads.
+I wanted to choose my Yandex Disk folder, edit files directly in File Explorer and leave sync running all day. The desktop and command-line executables together take up less than 5 MiB on disk.
 
-| On one Windows 11 PC | Before optimization | After |
-|---|---:|---:|
-| Combined size of the desktop and command-line executables | 5.71 MiB | 4.84 MiB |
-| Checking a folder with 783 entries using `status` | 490 ms | 89 ms |
-| From launch to a responsive window in a test profile | 70 ms | 71 ms |
-
-Opening and reading a 53-byte cached test file took 0.034 ms, compared with 0.028 ms for an ordinary file of the same size on the same NTFS volume. Opening an online-only file for the first time also includes the time to request and download its contents from Yandex.
-
-| Idle memory, MiB | YadClient before | YadClient after | Yandex Disk 4.30.3.5933 |
-|---|---:|---:|---:|
-| Private pages resident in RAM | 6.1 | 4.9 | 16.0 |
-| Private committed memory, including pages outside RAM | 8.3 | 6.3 | 83.0 |
-| Total working set, including shared pages in RAM | 45.0 | 29.9 | 73.6 |
-
-<details>
-<summary>Measurement conditions and how to repeat the comparison</summary>
-
-Measured on December 1, 2026, on Windows 11 x64, build 26300.10075. Both versions of YadClient were built in `release` mode. The executable sizes exclude the journal and downloaded files, whose sizes depend on the folder. [Original build](https://github.com/sheinv78/YadClient/commit/9704f72f205fc4e1188fd25de8e57ce3e17f527c) · [Optimized build](https://github.com/sheinv78/YadClient/commit/21d4a595071407b59334e57e096331d5c2366ebf)
-
-For `status`, the builds took turns checking the same connected folder with an empty sync queue. The table shows the median of 15 runs per build after warm-up. Window startup was measured from launch to a visible, responsive dialog showing its status, using a test profile with no folder connected and 21 measured launches per build after warm-up. Cached reads are medians of 101 open-read-close operations per file.
-
-For the memory measurement, each YadClient build reconnected to the same folder on startup. The window stayed open and untouched during sampling. The table reports the median of 13 samples taken every 2 seconds from 30 to 54 seconds after launch. The official client had been running for about 4 days and 7 hours. Its figures were sampled alongside the optimized YadClient build and sum `YandexDisk4.exe` and its child process `crashpad_handler.exe`.
-
-In two separate runs with the window closed to the tray, the optimized YadClient used 4.9 and 5.1 MiB of private RAM. Its total working set was 30.2 and 75.0 MiB respectively. The official client’s total working set was 73.8 and 73.7 MiB over the same intervals. In the run with the larger working set, 64.7 MiB of YadClient’s resident pages came from shareable Windows library images. A single physical page can count toward several processes’ working sets. [How Windows accounts for working sets](https://learn.microsoft.com/en-us/windows/win32/memory/working-set)
-
-To repeat the memory measurement, select the `Working Set - Private`, `Private Bytes`, and `Working Set` counters in the `Process` group in Windows Performance Monitor (`perfmon`). Use the parent process ID to identify Yandex Disk’s child process. [Windows memory counter definitions](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
-
-</details>
+On one Windows 11 PC, YadClient used about **5 MiB of private RAM** while idle, compared with about **16 MiB** for the official Yandex Disk client. Including shared pages, YadClient’s total working set was 30 MiB in one run and 75 MiB in the other. The official client was close to 74 MiB in both runs.
 
 ## Connect your folder
 
