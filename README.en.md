@@ -12,6 +12,10 @@ Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Ch
 2. Select **Sign in with Yandex**. Choose your account in the browser and allow YadClient to access your Disk. Sign-in completes automatically after you grant access. The client saves the token in Windows Credential Manager for your Windows account. [Yandex browser authorization](https://yandex.com/dev/id/doc/en/codes/code-url)
 3. Choose a folder and select **Connect**. A new profile suggests **My Disk** or **Мой Диск** under your Windows user folder, depending on your Windows display language. Select **Open folder** to browse it.
 
+File Explorer shows the selected folder under its own name with the YadClient icon in the navigation pane. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync. If the folder was already connected, it appears in the navigation pane the next time sync starts.
+
+Right-click a file and select **Always keep on this device** to download it for offline use. **Free up space** removes the local copy after the file has synced. Opening it again downloads it from Disk.
+
 If you see **Yandex application client ID**, the build has no shared application configured. Enter the client ID of your own screen-code application or select **Enter token**. [Configure a distribution build](#one-application-for-all-users)
 
 Use the **Language** list to choose **English**, **Русский** or **Windows default**. Windows default selects Russian for a Russian display language and English otherwise. The window and tray menu switch immediately, including during sign-in. The command-line help, sign-in prompts and status output use the saved preference the next time you run a command. Switching languages preserves the folder path.

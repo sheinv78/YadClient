@@ -100,6 +100,154 @@ fn external_read(path: &Path) -> Vec<u8> {
     output.stdout
 }
 
+fn explorer_state(path: &Path) -> Result<u32> {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $path = $env:YADCLIENT_TEST_FILE
+            $shell = New-Object -ComObject Shell.Application
+            $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($path))
+            $item = $folder.ParseName([IO.Path]::GetFileName($path))
+            if ($null -eq $item.ExtendedProperty('System.StorageProviderUIStatus')) { throw 'Empty Explorer status column' }
+            [Console]::Write($item.ExtendedProperty('System.StorageProviderState'))
+        "#])
+        .env("YADCLIENT_TEST_FILE", path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
+}
+
+fn wait_for_explorer_state(path: &Path, expected: &[u32]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = explorer_state(path)?;
+        if expected.contains(&state) {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Expected {expected:?}, Explorer reported {state}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with File Explorer"]
+fn explorer_upgrades_a_legacy_root_and_reports_file_states() -> Result<()> {
+    use windows::Storage::{Provider::StorageProviderSyncRootManager, StorageFolder};
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    use windows_sys::core::{GUID, w};
+
+    // Значения свойства System.StorageProviderState из Windows SDK (propkey.h).
+    const ONLINE_ONLY: u32 = 1;
+    const LOCAL: u32 = 2;
+    const PINNED: u32 = 3;
+    const PENDING_UPLOAD: u32 = 4;
+    const PENDING: u32 = 10;
+
+    let root = TestRoot::new();
+    let store = TestRoot::new();
+    let server = Server::new();
+    let disk = server.disk();
+    // Воспроизводим регистрацию предыдущей версии до появления записи в Проводнике.
+    let context = b"YadClient/1/12345\0decafbad";
+    let registration = CF_SYNC_REGISTRATION {
+        StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+        ProviderName: w!("YadClient"),
+        ProviderVersion: w!("0.1.0"),
+        ProviderId: GUID::from_u128(0xa734d8db_26e6_42da_ae99_a46d07a81a7c),
+        SyncRootIdentity: context.as_ptr().cast(),
+        SyncRootIdentityLength: context.len() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let policies = CF_SYNC_POLICIES {
+        StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+        Hydration: CF_HYDRATION_POLICY {
+            Primary: CF_HYDRATION_POLICY_FULL,
+            Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+        },
+        Population: CF_POPULATION_POLICY {
+            Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+        },
+        InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME
+            | CF_INSYNC_POLICY_TRACK_FILE_READONLY_ATTRIBUTE,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let hr = unsafe {
+        CfRegisterSyncRoot(
+            wide(&root.0).as_ptr(),
+            &registration,
+            &policies,
+            CF_REGISTER_FLAG_NONE,
+        )
+    };
+    assert_eq!(hr, 0);
+    let resource = disk.resource("disk:/untouched.txt")?.unwrap();
+    cloud::create(&root.0, &resource.name, &resource)?;
+    let projected = root.0.join(&resource.name);
+    let original_file = cloud::location_id(&projected)?;
+    let local = root.0.join("new.txt");
+    fs::write(&local, b"local change")?;
+
+    let connection = cloud::Connection::open(&fs::canonicalize(&root.0)?, disk, "12345")?;
+    assert_eq!(cloud::binding(&root.0)?.unwrap().generation, "decafbad");
+    assert_eq!(cloud::location_id(&projected)?, original_file);
+    let folder = StorageFolder::GetFolderFromPathAsync(&root.0.as_os_str().into())?.join()?;
+    let registration = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)?;
+    let id = registration.Id()?;
+    assert!(id.to_string().starts_with("YadClient!"));
+    assert_eq!(registration.DisplayNameResource()?, folder.Name()?);
+    assert!(registration.IconResource()?.to_string().ends_with(",-102"));
+    wait_for_explorer_state(&projected, &[ONLINE_ONLY])?;
+    wait_for_explorer_state(&local, &[PENDING_UPLOAD, PENDING])?;
+    let original = external_read(&projected);
+    assert!(!original.is_empty());
+    wait_for_explorer_state(&projected, &[LOCAL])?;
+    let mut sync = catalog::Sync::open(&root.0, store.0.clone(), "12345")?;
+    sync.cycle(connection.disk())?;
+    wait_for_explorer_state(&local, &[LOCAL])?;
+    let set_cache = |flags: [&str; 2]| -> Result<()> {
+        let output = Command::new("attrib.exe")
+            .args(flags)
+            .arg(&projected)
+            .output()?;
+        assert!(output.status.success() && output.stdout.is_empty());
+        Ok(())
+    };
+    set_cache(["-P", "+U"])?;
+    sync.cycle(connection.disk())?;
+    wait_for_explorer_state(&projected, &[ONLINE_ONLY])?;
+    set_cache(["-U", "+P"])?;
+    sync.cycle(connection.disk())?;
+    wait_for_explorer_state(&projected, &[PINNED])?;
+    set_cache(["-P", "+U"])?;
+    sync.cycle(connection.disk())?;
+    wait_for_explorer_state(&projected, &[ONLINE_ONLY])?;
+    assert_eq!(external_read(&projected), original);
+    sync.cycle(connection.disk())?;
+    wait_for_explorer_state(&projected, &[LOCAL])?;
+    fs::write(&local, b"edited")?;
+    wait_for_explorer_state(&local, &[PENDING_UPLOAD, PENDING])?;
+    assert_eq!(sync.local_status()?.0, 1);
+    drop(connection);
+    let again = cloud::Connection::open(&root.0, server.disk(), "12345")?;
+    assert_eq!(
+        StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&folder)?.Id()?,
+        id
+    );
+    drop(again);
+    cloud::detach(&root.0)?;
+    assert!(StorageProviderSyncRootManager::GetSyncRootInformationForId(&id).is_err());
+    assert!(cloud::binding(&root.0)?.is_none());
+    Ok(())
+}
+
 #[test]
 fn async_disk_writes_finish_before_success_is_reported() -> Result<()> {
     let server = Server::new();

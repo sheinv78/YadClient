@@ -16,6 +16,7 @@ struct Local {
     size: u64,
     dir: bool,
     placeholder: Option<LocalEntry>,
+    cache_request: Option<cloud::CacheRequest>,
 }
 
 impl Local {
@@ -31,6 +32,7 @@ impl Local {
             size: metadata.file_size(),
             dir: metadata.is_dir(),
             placeholder,
+            cache_request: cloud::CacheRequest::from_attributes(metadata.file_attributes()),
         }))
     }
 
@@ -567,6 +569,9 @@ impl Sync {
                 }
                 if ph.identity != identity || base.is_none() {
                     self.remember(key, resource)?;
+                }
+                if let Some(request) = local.cache_request {
+                    request.apply(&path, &identity)?;
                 }
                 return Ok(false);
             }

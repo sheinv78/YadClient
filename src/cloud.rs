@@ -1,3 +1,5 @@
+mod explorer;
+
 use crate::disk::{Disk, Identity, Kind, Resource};
 use crate::{Result, i18n::Text, wide};
 use std::fs::{self, File, OpenOptions};
@@ -11,10 +13,8 @@ use std::{ptr, slice};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::{CloudFilters::*, FileSystem::*};
-use windows_sys::core::{GUID, w};
 
 const OWNER: &[u8] = b"YadClient/1/";
-const PROVIDER: GUID = GUID::from_u128(0xa734d8db_26e6_42da_ae99_a46d07a81a7c);
 const MAX_IDENTITY: usize = 4096;
 
 fn checked(hr: i32, operation: &str) -> Result<()> {
@@ -55,8 +55,9 @@ fn tag_info(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     Ok(tag)
 }
 
-fn state(tag: &FILE_ATTRIBUTE_TAG_INFO) -> u32 {
-    unsafe { CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes, tag.ReparseTag) }
+fn not_cloud_file(hr: i32) -> bool {
+    hr == windows::core::HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE).0
+        || hr == windows::core::HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT).0
 }
 
 fn root_identity(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -77,9 +78,7 @@ fn root_identity(path: &Path) -> Result<Option<Vec<u8>>> {
             &mut used,
         )
     };
-    if hr == (0x80070000u32 | ERROR_NOT_A_CLOUD_FILE) as i32
-        || hr == (0x80070000u32 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT) as i32
-    {
+    if not_cloud_file(hr) {
         if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Text::SeparateFolder.into());
         }
@@ -104,8 +103,8 @@ pub struct Binding {
     pub generation: String,
 }
 
-pub fn binding(path: &Path) -> Result<Option<Binding>> {
-    if let Some(existing) = root_identity(path)? {
+impl Binding {
+    fn parse(existing: &[u8]) -> Result<Self> {
         let bytes = existing
             .strip_prefix(OWNER)
             .ok_or(Text::FolderBelongsToOtherProvider)?;
@@ -114,73 +113,55 @@ pub fn binding(path: &Path) -> Result<Option<Binding>> {
         if account.is_empty() || !generation.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid cloud folder registration".into());
         }
-        return Ok(Some(Binding {
+        Ok(Self {
             account: account.into(),
             generation: generation.into(),
-        }));
+        })
     }
-    Ok(None)
+}
+
+pub fn binding(path: &Path) -> Result<Option<Binding>> {
+    root_identity(path)?
+        .as_deref()
+        .map(Binding::parse)
+        .transpose()
 }
 
 fn register(path: &Path, account: &str) -> Result<Binding> {
-    if let Some(existing) = binding(path)? {
-        return if existing.account == account {
-            Ok(existing)
-        } else {
-            Err(Text::FolderBelongsToOtherAccount.into())
-        };
+    if let Some(identity) = root_identity(path)? {
+        let existing = Binding::parse(&identity)?;
+        if existing.account != account {
+            return Err(Text::FolderBelongsToOtherAccount.into());
+        }
+        // Сохраняем идентификатор NTFS и поколение журнала при обновлении старого клиента.
+        explorer::register(path, &identity)?;
+        return Ok(existing);
     }
     if fs::read_dir(path)?.next().transpose()?.is_some() {
         return Err(Text::EmptyFolderRequired.into());
     }
     // У повторно подключённого пустого каталога должна быть новая история синхронизации.
-    let generation = crate::journal::unique_id()?;
-    let identity = [OWNER, account.as_bytes(), &[0u8], generation.as_bytes()].concat();
-    let registration = CF_SYNC_REGISTRATION {
-        StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
-        ProviderName: w!("YadClient"),
-        ProviderVersion: w!("0.1.0"),
-        ProviderId: PROVIDER,
-        SyncRootIdentity: identity.as_ptr().cast(),
-        SyncRootIdentityLength: identity.len() as u32,
-        FileIdentity: ptr::null(),
-        FileIdentityLength: 0,
-    };
-    let policies = CF_SYNC_POLICIES {
-        StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
-        Hydration: CF_HYDRATION_POLICY {
-            Primary: CF_HYDRATION_POLICY_FULL,
-            Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
-        },
-        Population: CF_POPULATION_POLICY {
-            Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
-            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
-        },
-        InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME
-            | CF_INSYNC_POLICY_TRACK_FILE_READONLY_ATTRIBUTE,
-        HardLink: CF_HARDLINK_POLICY_NONE,
-        PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
-    };
-    checked(
-        unsafe {
-            CfRegisterSyncRoot(
-                wide(path).as_ptr(),
-                &registration,
-                &policies,
-                CF_REGISTER_FLAG_NONE,
-            )
-        },
-        "Register cloud folder",
-    )?;
-    Ok(Binding {
+    let binding = Binding {
         account: account.into(),
-        generation,
-    })
+        generation: crate::journal::unique_id()?,
+    };
+    let identity = [
+        OWNER,
+        account.as_bytes(),
+        &[0u8],
+        binding.generation.as_bytes(),
+    ]
+    .concat();
+    explorer::register(path, &identity)?;
+    Ok(binding)
 }
 
 pub fn detach(path: &Path) -> Result<()> {
     if !root_identity(path)?.is_some_and(|id| id.starts_with(OWNER)) {
         return Err("This is not a YadClient root".into());
+    }
+    if explorer::unregister(path)? {
+        return Ok(());
     }
     checked(
         unsafe { CfUnregisterSyncRoot(wide(path).as_ptr()) },
@@ -363,29 +344,26 @@ pub struct LocalEntry {
 }
 
 fn read_entry(file: &File) -> Result<Option<LocalEntry>> {
-    let tag = tag_info(file)?;
-    let flags = state(&tag);
-    if flags == CF_PLACEHOLDER_STATE_INVALID
-        || flags & CF_PLACEHOLDER_STATE_PLACEHOLDER == 0
-        || flags & CF_PLACEHOLDER_STATE_SYNC_ROOT != 0
-    {
-        return Ok(None);
-    }
+    // В другом процессе Windows может скрывать облачный тег в атрибутах файла.
     let mut buffer = [0u64; (size_of::<CF_PLACEHOLDER_BASIC_INFO>() + MAX_IDENTITY).div_ceil(8)];
     let mut used = 0;
-    checked(
-        unsafe {
-            CfGetPlaceholderInfo(
-                file.as_raw_handle(),
-                CF_PLACEHOLDER_INFO_BASIC,
-                buffer.as_mut_ptr().cast(),
-                size_of_val(&buffer) as u32,
-                &mut used,
-            )
-        },
-        "Read placeholder",
-    )?;
+    let hr = unsafe {
+        CfGetPlaceholderInfo(
+            file.as_raw_handle(),
+            CF_PLACEHOLDER_INFO_BASIC,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut used,
+        )
+    };
+    if not_cloud_file(hr) {
+        return Ok(None);
+    }
+    checked(hr, "Read placeholder")?;
     let info = unsafe { &*buffer.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>() };
+    if info.FileId == info.SyncRootFileId {
+        return Ok(None);
+    }
     let start = offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity);
     let end = start + info.FileIdentityLength as usize;
     if end > used as usize || end > size_of_val(&buffer) {
@@ -400,6 +378,66 @@ fn read_entry(file: &File) -> Result<Option<LocalEntry>> {
 
 pub fn local_entry(path: &Path) -> Result<Option<LocalEntry>> {
     read_entry(&open_attributes(path, 0, SHARE_ALL)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheRequest {
+    KeepLocal,
+    FreeSpace,
+}
+
+impl CacheRequest {
+    pub fn from_attributes(attributes: u32) -> Option<Self> {
+        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return None;
+        }
+        let online_only =
+            attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0;
+        match (
+            attributes & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED),
+            online_only,
+        ) {
+            (FILE_ATTRIBUTE_PINNED, true) => Some(Self::KeepLocal),
+            (FILE_ATTRIBUTE_UNPINNED, false) => Some(Self::FreeSpace),
+            _ => None,
+        }
+    }
+
+    pub fn apply(self, path: &Path, expected: &Identity) -> Result<()> {
+        // Редактор может изменить файл или пользователь может снять закрепление после обхода.
+        let file = match self {
+            Self::KeepLocal => open_attributes(path, WRITE_DAC, SHARE_ALL)?,
+            Self::FreeSpace => exclusive(path, FILE_WRITE_ATTRIBUTES, expected)?,
+        };
+        if Self::from_attributes(tag_info(&file)?.FileAttributes) != Some(self) {
+            return Ok(());
+        }
+        let handle = file.as_raw_handle();
+        match self {
+            Self::KeepLocal => checked(
+                unsafe {
+                    CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, ptr::null_mut())
+                },
+                "Keep cloud file on this device",
+            ),
+            Self::FreeSpace => checked(
+                unsafe {
+                    CfUpdatePlaceholder(
+                        handle,
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        0,
+                        CF_UPDATE_FLAG_VERIFY_IN_SYNC | CF_UPDATE_FLAG_DEHYDRATE,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                },
+                "Free local space for synchronized file",
+            ),
+        }
+    }
 }
 
 pub fn file_info(file: &File) -> io::Result<(u64, u32)> {
