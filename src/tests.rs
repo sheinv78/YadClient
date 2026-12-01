@@ -571,7 +571,7 @@ fn desktop_worker_reports_sync_and_pauses_cleanly() -> Result<()> {
     let data = storage.0.clone();
     let disk = server.disk();
     let worker = std::thread::spawn(move || {
-        runtime::serve_with(&mount, true, disk, &data, &signal, |state| {
+        runtime::serve_with(&mount, true, disk, &data, &signal, None, |state| {
             sender.send(state).unwrap()
         })
     });

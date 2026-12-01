@@ -4,6 +4,7 @@ mod credentials;
 mod disk;
 mod drive;
 mod i18n;
+mod instance;
 mod journal;
 mod names;
 mod runtime;
@@ -117,7 +118,14 @@ fn command_line(language: Language) -> Result<()> {
             language,
         ),
         ("logout", 1) => credentials::logout(),
-        ("run" | "serve", 2) => runtime::run(path()?, command == "serve"),
+        ("run" | "serve", 2) => runtime::run(path()?, command == "serve", None),
+        ("serve", 3) => {
+            let parent = args[2]
+                .to_str()
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or(Text::InvalidArguments)?;
+            runtime::run(path()?, true, Some(parent))
+        }
         ("background", 2) => runtime::background(path()?),
         ("stop", 2) => runtime::stop(path()?),
         ("status", 2) => runtime::status(path()?, language),

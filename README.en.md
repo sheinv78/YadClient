@@ -56,6 +56,8 @@ Use the **Language** list to choose **English**, **Русский** or **Windows
 
 Closing the window keeps the client running in the system tray. Click the icon to open the window, or right-click it for sync status, the folder, pause, resume and exit. Pausing or exiting allows the current operation to finish. The next launch remembers the folder and whether sync was active.
 
+Only one client runs in a user session. Launching YadClient again from **Start** opens its existing window. If the console client is running, use `stop` before switching to the desktop interface.
+
 ## Use PowerShell
 
 ```powershell

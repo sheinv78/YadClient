@@ -138,8 +138,9 @@ messages! {
     EmptyFolderRequired => ("Для первого подключения выберите пустую папку.", "Choose an empty folder for the first connection."),
     SeparateFolder => ("Выберите локальную папку вне облачных папок и точек соединения.", "Choose a local folder outside cloud folders and junctions."),
     AlreadyConnected => ("Для этой папки синхронизация уже запущена.", "Sync is already running for this folder."),
+    AppRunning => ("YadClient уже запущен. Для запуска другой копии сначала завершите текущую.", "YadClient is already running. Exit the current instance before starting another."),
+    BackgroundFailed => ("Фоновый клиент не запустился. Подробности в client.log.", "The background client did not start. See client.log for details."),
     NotConnected => ("Папка не подключена.", "The folder is not connected."),
-    StartingUp => ("Предыдущее окно YadClient ещё запускается.", "The existing YadClient window is still starting."),
     TrayUnavailable => ("Область уведомлений Windows пока недоступна. Закрыть программу можно кнопкой «Выход».", "The Windows notification area is unavailable. Select Exit to close YadClient."),
     Registration => (
         "На странице Яндекса выберите «Для доступа к API или отладки». Укажите название и контактную почту.\n\nРазрешения Диска\ncloud_api:disk.read\ncloud_api:disk.write\ncloud_api:disk.info\n\nСкопируйте ClientID созданного приложения в окно YadClient.",

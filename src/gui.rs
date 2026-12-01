@@ -8,11 +8,7 @@ use crate::{
     wide,
 };
 use std::ffi::{OsStr, OsString};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::os::windows::{
-    ffi::OsStringExt,
-    io::{FromRawHandle, OwnedHandle},
-};
+use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
@@ -22,7 +18,7 @@ use std::sync::{
 };
 use std::{io, mem, ptr, thread, time::Duration};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*};
+use windows_sys::Win32::System::{Com::*, LibraryLoader::GetModuleHandleW};
 use windows_sys::Win32::UI::{
     Controls::{EM_SETLIMITTEXT, EM_SETPASSWORDCHAR},
     Input::KeyboardAndMouse::{EnableWindow, SetFocus},
@@ -825,17 +821,8 @@ fn run() -> Result<()> {
     let startup = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--startup");
-    let profile = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
-    let mut hash = DefaultHasher::new();
-    profile.to_string_lossy().to_uppercase().hash(&mut hash);
-    let instance_name = wide(format!("Local\\YadClient.Desktop.{:016x}", hash.finish()));
-    let mutex = unsafe { CreateMutexW(ptr::null(), FALSE, instance_name.as_ptr()) };
-    if mutex.is_null() {
-        return Err(io::Error::last_os_error().into());
-    }
-    let existing = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
-    let _mutex = unsafe { OwnedHandle::from_raw_handle(mutex) };
-    if existing {
+    let instance = crate::instance::Instance::profile()?;
+    let Some(mutex) = instance.claim()? else {
         if startup {
             return Ok(());
         }
@@ -847,15 +834,18 @@ fn run() -> Result<()> {
                 if window.is_null() {
                     break;
                 }
-                if !unsafe { GetPropW(window, instance_name.as_ptr()) }.is_null() {
+                if !unsafe { GetPropW(window, instance.window.as_ptr()) }.is_null() {
                     post_action(window, SHOW);
                     return Ok(());
                 }
             }
+            if instance.console_running()? {
+                return Ok(());
+            }
             thread::sleep(Duration::from_millis(50));
         }
-        return Err(Text::StartingUp.into());
-    }
+        return Ok(());
+    };
     drive::cleanup()?;
     let settings = Settings::load()?;
     let window = unsafe {
@@ -875,7 +865,7 @@ fn run() -> Result<()> {
     if window.is_null() {
         return Err(io::Error::last_os_error().into());
     }
-    if unsafe { SetPropW(window, instance_name.as_ptr(), mutex) } == 0 {
+    if unsafe { SetPropW(window, instance.window.as_ptr(), mutex.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
     let mut app = App::new(window, settings)?;
@@ -933,7 +923,7 @@ fn run() -> Result<()> {
     drop(app);
     unsafe {
         KillTimer(window, 1);
-        RemovePropW(window, instance_name.as_ptr());
+        RemovePropW(window, instance.window.as_ptr());
         DestroyWindow(window);
     }
     Ok(())

@@ -1,6 +1,6 @@
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, mem, ptr, thread};
 use windows_sys::Win32::Foundation::*;
@@ -23,7 +23,21 @@ fn launch(profile: &Path, project_id: Option<&str>) -> io::Result<TestProcess> {
 }
 
 fn launch_mode(profile: &Path, project_id: Option<&str>, startup: bool) -> io::Result<TestProcess> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_yadclient-gui"));
+    launch_at(
+        Path::new(env!("CARGO_BIN_EXE_yadclient-gui")),
+        profile,
+        project_id,
+        startup,
+    )
+}
+
+fn launch_at(
+    exe: &Path,
+    profile: &Path,
+    project_id: Option<&str>,
+    startup: bool,
+) -> io::Result<TestProcess> {
+    let mut command = Command::new(exe);
     if startup {
         command.arg("--startup");
     }
@@ -239,7 +253,25 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         PostMessageW(window, WM_CLOSE, 0, 0);
     }
     wait(|| unsafe { IsWindowVisible(window) } == 0, "close to tray");
-    let mut second = launch(&profile, None)?;
+    let portable = profile.join("portable");
+    fs::create_dir(&portable)?;
+    let copy = portable.join("yadclient-gui.exe");
+    fs::copy(env!("CARGO_BIN_EXE_yadclient-gui"), &copy)?;
+    let mut second = launch_at(&copy, &profile, None, false)?;
+    let mut automatic = launch_mode(&profile, None, true)?;
+    let alternative = profile.join("another folder");
+    for action in ["run", "serve", "background"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_yadclient"))
+            .env("LOCALAPPDATA", &profile)
+            .env("YADISK_TOKEN", "")
+            .arg(action)
+            .arg(&alternative)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("YadClient is already running"));
+    }
+    assert!(!alternative.exists());
+    assert!(automatic.0.wait()?.success());
     wait(
         || second.0.try_wait().unwrap().is_some_and(|s| s.success()),
         "second instance returned",
@@ -366,6 +398,76 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         || restarted.0.try_wait().unwrap().is_some_and(|s| s.success()),
         "restarted process exited",
     );
+    assert_eq!(
+        fs::canonicalize(&profile)?.parent(),
+        Some(fs::canonicalize(&parent)?.as_path())
+    );
+    fs::remove_dir_all(&profile)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "starts temporary background clients in a separate Windows profile"]
+fn concurrent_background_commands_start_one_provider() -> io::Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/gui-tests");
+    fs::create_dir_all(&parent)?;
+    let profile = parent.join(format!("console-{}-{unique}", std::process::id()));
+    fs::create_dir(&profile)?;
+    let folders = [profile.join("first"), profile.join("second")];
+    let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?;
+    let proxy = format!("http://{endpoint}");
+    let command = |action: &str, path: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_yadclient"));
+        cmd.env("USERPROFILE", &profile)
+            .env("LOCALAPPDATA", &profile)
+            .env("YADISK_TOKEN", "test-token")
+            .env("HTTPS_PROXY", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("NO_PROXY", "")
+            .arg(action)
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    let mut a = command("background", &folders[0]).spawn()?;
+    let mut b = command("background", &folders[1]).spawn()?;
+    let results = [a.wait()?.success(), b.wait()?.success()];
+    let active = folders
+        .iter()
+        .position(|f| f.is_dir())
+        .expect("One active folder");
+    // Завершаем тестовый процесс также при ошибке проверки.
+    let checks = std::panic::catch_unwind(|| -> io::Result<()> {
+        assert_ne!(results[0], results[1]);
+        assert!(results[active]);
+        assert!(!folders[1 - active].exists());
+        let mut startup = launch_mode(&profile, None, true)?;
+        let mut manual = launch(&profile, None)?;
+        for app in [&mut startup, &mut manual] {
+            wait(
+                || app.0.try_wait().unwrap().is_some_and(|s| s.success()),
+                "GUI yields to the console provider",
+            );
+        }
+        assert!(!command("run", &folders[1 - active]).status()?.success());
+        Ok(())
+    });
+    for folder in &folders {
+        if folder.is_dir() {
+            assert!(command("stop", folder).status()?.success());
+            wait(
+                || !command("stop", folder).status().unwrap().success(),
+                "background provider exited",
+            );
+        }
+    }
+    checks.unwrap()?;
     assert_eq!(
         fs::canonicalize(&profile)?.parent(),
         Some(fs::canonicalize(&parent)?.as_path())

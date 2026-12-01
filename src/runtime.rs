@@ -93,12 +93,42 @@ pub fn stop(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(path: &Path, reconnect: bool) -> Result<()> {
+fn ready_event(parent: u32) -> Vec<u16> {
+    wide(format!("Local\\YadClient.BackgroundReady.{parent}"))
+}
+
+pub fn run(path: &Path, reconnect: bool, parent: Option<u32>) -> Result<()> {
+    let _instance = crate::instance::Instance::profile()?.claim_console()?;
     let disk = Disk::new(&credentials::read()?)?;
-    serve(path, reconnect, disk, &storage()?)
+    serve_with(
+        path,
+        reconnect,
+        disk,
+        &storage()?,
+        &AtomicBool::new(false),
+        parent,
+        |_| {},
+    )
+}
+
+fn signal_ready(parent: Option<u32>) -> Result<()> {
+    if let Some(pid) = parent {
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_event(pid).as_ptr()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
 }
 
 pub fn open_desktop() -> Result<()> {
+    if crate::instance::Instance::profile()?.console_running()? {
+        return Err(Text::AppRunning.into());
+    }
     let exe = std::env::current_exe()?.with_file_name("yadclient-gui.exe");
     Command::new(exe).spawn()?;
     Ok(())
@@ -358,6 +388,7 @@ pub fn status(path: &Path, language: Language) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn serve(path: &Path, reconnect: bool, disk: Disk, storage: &Path) -> Result<()> {
     serve_with(
         path,
@@ -365,6 +396,7 @@ pub fn serve(path: &Path, reconnect: bool, disk: Disk, storage: &Path) -> Result
         disk,
         storage,
         &AtomicBool::new(false),
+        None,
         |_| {},
     )
 }
@@ -375,11 +407,13 @@ pub(crate) fn serve_with(
     disk: Disk,
     storage: &Path,
     cancelled: &AtomicBool,
+    parent: Option<u32>,
     report: impl FnMut(Progress),
 ) -> Result<()> {
     fs::create_dir_all(path)?;
     let path = fs::canonicalize(path)?;
     let stop = StopEvent::new(&path, cancelled)?;
+    signal_ready(parent)?;
     serve_session(&path, reconnect, disk, storage, &stop, |_| Ok(()), report)
 }
 
@@ -523,6 +557,10 @@ impl Drop for Changes {
 }
 
 pub fn background(path: &Path) -> Result<()> {
+    let instance = crate::instance::Instance::profile()?;
+    if instance.running()? {
+        return Err(Text::AppRunning.into());
+    }
     let state = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
     let directory = Path::new(&state).join("YadClient");
     fs::create_dir_all(&directory)?;
@@ -534,15 +572,28 @@ pub fn background(path: &Path) -> Result<()> {
         .truncate(truncate)
         .append(!truncate)
         .open(log_path)?;
-    Command::new(std::env::current_exe()?)
+    let pid = std::process::id();
+    let raw = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ready_event(pid).as_ptr()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let ready = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let child = Command::new(std::env::current_exe()?)
         .arg("serve")
         .arg(path)
+        .arg(pid.to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    Ok(())
+    let handles = [ready.as_raw_handle(), child.as_raw_handle()];
+    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, 15000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_FAILED => Err(io::Error::last_os_error().into()),
+        _ if instance.running()? => Err(Text::AppRunning.into()),
+        _ => Err(Text::BackgroundFailed.into()),
+    }
 }
 
 pub fn autostart(path: Option<&Path>) -> Result<()> {
