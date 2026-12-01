@@ -5,6 +5,47 @@ use crate::tests::{
 };
 
 #[test]
+fn familiar_folders_open_after_reconnect_and_refresh_without_leaking_between_accounts() -> Result<()>
+{
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let path = PathBuf::from("Архив").join(LEAF);
+    {
+        let old = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+        assert!(old.lookup(&path).is_ok());
+        old.save_listings();
+    }
+    let before = {
+        let mut state = server.state.lock().unwrap();
+        state.files.remove(FILE);
+        state.requests
+    };
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let stale = volume.lookup(&path).unwrap();
+    assert!(stale.lock().unwrap().restored);
+    assert_eq!(server.state.lock().unwrap().requests, before);
+    assert_eq!(
+        stale.lock().unwrap().verify_restored(&volume.disk),
+        Err(STATUS_FILE_INVALID)
+    );
+    for _ in 0..2 {
+        volume.refresh_requested_directory();
+    }
+    assert!(matches!(
+        volume.lookup(&path),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    let other = Volume::new(server.disk(), "different", "Test", &storage.0)?;
+    let before_other = server.state.lock().unwrap().requests;
+    assert!(matches!(
+        other.lookup(&path),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert!(server.state.lock().unwrap().requests > before_other);
+    Ok(())
+}
+
+#[test]
 fn explorer_defers_remote_mp3_properties_until_the_track_is_cached() -> Result<()> {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     let server = Server::new();

@@ -57,6 +57,7 @@ impl Volume {
         if e.key.as_os_str().is_empty() {
             return Err(STATUS_ACCESS_DENIED);
         }
+        e.verify_restored(&self.disk)?;
         let remote = &e.resource;
         if e.is_dir() {
             if !self.disk.list(&remote.path).map_err(status)?.is_empty() {
@@ -74,7 +75,10 @@ impl Volume {
         e.deleted = true;
         e.pending = None;
         ns.nodes.remove(&key(&e.key));
-        ns.invalidate_all();
+        ns.invalidate(&key(e.key.parent().unwrap()));
+        if e.is_dir() {
+            ns.invalidate_tree(&key(&e.key));
+        }
         Ok(())
     }
 }
@@ -93,10 +97,11 @@ impl Volume {
             Ok(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) if create => {
                 let parent = ns.lookup(path.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
-                let parent = parent.lock().unwrap();
+                let mut parent = parent.lock().unwrap();
                 if !parent.is_dir() {
                     return Err(STATUS_NOT_A_DIRECTORY);
                 }
+                parent.verify_restored(&self.disk)?;
                 let leaf = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -251,17 +256,21 @@ impl Volume {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or(STATUS_OBJECT_NAME_INVALID)?;
-        let target = format!(
-            "{}/{}",
-            parent.lock().unwrap().resource.path.trim_end_matches('/'),
-            leaf
-        );
+        let target = {
+            let mut parent = parent.lock().unwrap();
+            parent.verify_restored(&self.disk)?;
+            format!("{}/{}", parent.resource.path.trim_end_matches('/'), leaf)
+        };
         let previous = match ns.lookup(&dest) {
             Ok(node) => Some(node),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => None,
             Err(e) => return Err(e),
         };
-        let old = node.lock().unwrap().key.clone();
+        let old = {
+            let mut entry = node.lock().unwrap();
+            entry.verify_restored(&self.disk)?;
+            entry.key.clone()
+        };
         if old.as_os_str().is_empty() || (dest.starts_with(&old) && dest != old) {
             return Err(STATUS_ACCESS_DENIED);
         }
@@ -327,7 +336,10 @@ impl Volume {
             e.resource.name = e.resource.path.rsplit('/').next().unwrap().into();
             ns.nodes.insert(key(&e.key), node.clone());
         }
-        ns.invalidate_all();
+        ns.invalidate(&key(old.parent().unwrap()));
+        ns.invalidate(&key(dest.parent().unwrap()));
+        ns.invalidate_tree(&key(&old));
+        ns.invalidate_tree(&key(&dest));
         Ok(())
     }
 }

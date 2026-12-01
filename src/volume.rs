@@ -1,6 +1,7 @@
 mod cache;
 mod handler;
 mod library;
+mod listings;
 mod native;
 mod spool;
 #[cfg(test)]
@@ -39,6 +40,7 @@ struct Entry {
     handles: usize,
     pending: Option<Pending>,
     deleted: bool,
+    restored: bool,
 }
 
 fn hash(value: impl Hash) -> u64 {
@@ -99,6 +101,7 @@ impl Entry {
             handles: 0,
             pending: None,
             deleted: false,
+            restored: false,
         }
     }
     fn remote_audio(&self) -> bool {
@@ -119,6 +122,25 @@ impl Entry {
     fn is_dir(&self) -> bool {
         self.resource.kind == Kind::Dir
     }
+
+    fn verify_restored(&mut self, disk: &Disk) -> OperationResult<()> {
+        if self.restored {
+            let original = &self.resource;
+            let current = disk.resource(&original.path).map_err(status)?;
+            if !current.is_some_and(|item| {
+                item.kind == original.kind
+                    && item.path == original.path
+                    && item.created == original.created
+                    && (self.is_dir()
+                        || (item.identity() == original.identity() && item.size == original.size))
+            }) {
+                return Err(STATUS_FILE_INVALID);
+            }
+            self.restored = false;
+        }
+        Ok(())
+    }
+
     fn stage(&mut self, volume: &Volume, preserve: bool) -> OperationResult<File> {
         if self.pending.is_none() {
             self.pending = Some(
@@ -156,6 +178,7 @@ impl Entry {
             self.deleted = true;
         } else {
             self.resource = saved;
+            self.restored = false;
         }
         Ok(true)
     }
@@ -166,6 +189,7 @@ struct Namespace {
     listed: HashMap<String, Listing>,
     loading: HashMap<String, Arc<()>>,
     failures: HashMap<String, (Instant, i32)>,
+    snapshots: listings::Listings,
 }
 
 impl Namespace {
@@ -181,7 +205,7 @@ impl Namespace {
         self.listed.get_mut(index).is_some_and(|listing| {
             let age = listing.checked.elapsed();
             listing.refresh_requested |= age >= DIRECTORY_REFRESH;
-            browsing || age < MAX_DIRECTORY_AGE
+            browsing || (!listing.restored && age < MAX_DIRECTORY_AGE)
         })
     }
 
@@ -189,18 +213,22 @@ impl Namespace {
         self.listed.remove(index);
         self.loading.remove(index);
         self.failures.remove(index);
+        self.snapshots.invalidate(|cached| cached == index);
     }
 
-    fn invalidate_all(&mut self) {
-        self.listed.clear();
-        self.loading.clear();
-        self.failures.clear();
+    fn invalidate_tree(&mut self, index: &str) {
+        let inside = |cached: &str| Path::new(cached).starts_with(index);
+        self.listed.retain(|cached, _| !inside(cached));
+        self.loading.retain(|cached, _| !inside(cached));
+        self.failures.retain(|cached, _| !inside(cached));
+        self.snapshots.invalidate(inside);
     }
 }
 
 struct Listing {
     checked: Instant,
     refresh_requested: bool,
+    restored: bool,
 }
 
 pub(crate) struct Volume {
@@ -219,6 +247,12 @@ pub(crate) struct Volume {
 impl Volume {
     pub(crate) fn new(disk: Disk, account: &str, label: &str, storage: &Path) -> Result<Self> {
         let spool = spool_directory(storage, account);
+        let snapshots = listings::Listings::load(
+            storage
+                .join("cache")
+                .join(spool.file_name().unwrap())
+                .join("listings-v1.json"),
+        );
         let mut nodes = Table::new();
         let root = Entry::new(
             PathBuf::new(),
@@ -250,6 +284,7 @@ impl Volume {
                 listed: HashMap::new(),
                 loading: HashMap::new(),
                 failures: HashMap::new(),
+                snapshots,
             }),
         })
     }
@@ -297,6 +332,10 @@ impl Volume {
             }
             let (base, remote) = (dir.key.clone(), dir.resource.path.clone());
             drop(dir);
+            if browsing && let Some(resources) = ns.snapshots.get(&index, &remote) {
+                Self::apply_listing(&mut ns, index, &base, resources, true);
+                return Ok(ns);
+            }
             let ticket = Arc::new(());
             ns.loading.insert(index.clone(), ticket.clone());
             drop(ns);
@@ -315,7 +354,8 @@ impl Volume {
             ns.loading.remove(&index);
             match response {
                 Ok(resources) => {
-                    Self::apply_listing(&mut ns, index, &base, resources);
+                    ns.snapshots.remember(&index, &remote, &resources);
+                    Self::apply_listing(&mut ns, index, &base, resources, false);
                 }
                 Err(error) => {
                     let Some(previous) = ns.listed.get_mut(&index) else {
@@ -323,6 +363,9 @@ impl Volume {
                         ns.failures.insert(index, (Instant::now(), error));
                         return Err(error);
                     };
+                    if previous.restored && !browsing {
+                        return Err(status(error));
+                    }
                     previous.checked = Instant::now();
                 }
             }
@@ -335,6 +378,7 @@ impl Volume {
         index: String,
         base: &Path,
         resources: Vec<Resource>,
+        restored: bool,
     ) -> bool {
         let mut children = std::collections::HashSet::new();
         let mut removed_dirs = Vec::new();
@@ -345,7 +389,9 @@ impl Volume {
             children.insert(k.clone());
             let node = ns.nodes.entry(k).or_insert_with(|| {
                 changed = true;
-                Arc::new(Mutex::new(Entry::new(child.clone(), resource.clone())))
+                let mut entry = Entry::new(child.clone(), resource.clone());
+                entry.restored = restored;
+                Arc::new(Mutex::new(entry))
             });
             let mut entry = node.lock().unwrap();
             if entry.pending.is_none()
@@ -353,10 +399,15 @@ impl Volume {
                 && (entry.resource != resource || entry.deleted)
             {
                 changed = true;
-                if entry.is_dir() && resource.kind != Kind::Dir {
+                if entry.is_dir()
+                    && (resource.kind != Kind::Dir || entry.resource.created != resource.created)
+                {
                     removed_dirs.push(key(&entry.key));
                 }
                 *entry = Entry::new(child, resource);
+                entry.restored = restored;
+            } else if !restored && !entry.deleted && entry.resource == resource {
+                entry.restored = false;
             }
         }
         ns.nodes.retain(|k, node| {
@@ -380,13 +431,15 @@ impl Volume {
             ns.listed.retain(|dir, _| keep(dir));
             ns.loading.retain(|dir, _| keep(dir));
             ns.failures.retain(|dir, _| keep(dir));
+            ns.snapshots.invalidate(|dir| !keep(dir));
         }
         ns.failures.remove(&index);
         ns.listed.insert(
             index,
             Listing {
                 checked: Instant::now(),
-                refresh_requested: false,
+                refresh_requested: restored,
+                restored,
             },
         );
         changed
@@ -413,7 +466,8 @@ impl Volume {
             && listing.checked == checked
         {
             if let Ok(resources) = resources {
-                if Self::apply_listing(&mut ns, index, &base, resources) {
+                ns.snapshots.remember(&index, &remote, &resources);
+                if Self::apply_listing(&mut ns, index, &base, resources, false) {
                     return Some(base);
                 }
             } else {
@@ -422,6 +476,15 @@ impl Volume {
             }
         }
         None
+    }
+
+    fn save_listings(&self) {
+        let save = self.namespace.lock().unwrap().snapshots.pending_save();
+        if let Some(save) = save
+            && let Err(error) = save()
+        {
+            eprintln!("Cannot save directory cache: {error}");
+        }
     }
 
     fn notify_cached_audio(&self, letter: char) {
@@ -524,6 +587,8 @@ impl Volume {
             let _appearance = crate::drive::Decoration::new(letter, &self.label.to_string()?)?;
             ready()?;
             let mut last = None;
+            let mut last_cache_save = Instant::now();
+            let mut warm_root = true;
             loop {
                 let state = match self.retry() {
                     Ok(()) => Progress::Current,
@@ -536,7 +601,15 @@ impl Volume {
                 if stop() {
                     break;
                 }
+                if last_cache_save.elapsed() >= DIRECTORY_REFRESH {
+                    self.save_listings();
+                    last_cache_save = Instant::now();
+                }
                 self.notify_cached_audio(letter);
+                if std::mem::take(&mut warm_root) {
+                    // Диск уже подключён. Первый запрос Проводника может разделить этот ответ.
+                    drop(self.directory(Path::new(""), true));
+                }
                 if let Some(folder) = self.refresh_requested_directory() {
                     use windows_sys::Win32::UI::Shell::{
                         SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify,
@@ -559,6 +632,8 @@ impl Volume {
         for (_, node) in self.open_files.lock().unwrap().drain() {
             node.lock().unwrap().handles -= 1;
         }
-        result.and_then(|_| self.retry())
+        let result = result.and_then(|_| self.retry());
+        self.save_listings();
+        result
     }
 }
