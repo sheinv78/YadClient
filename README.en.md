@@ -6,7 +6,7 @@ YadClient mounts Yandex Disk as a drive letter in Windows Explorer. Open cloud f
 
 ## Installation
 
-1. Run `YadClient-0.3.2-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.2/YadClient-0.3.2-x64-en-US.exe)
+1. Run `YadClient-0.3.3-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.3/YadClient-0.3.3-x64-en-US.exe)
 2. Select **Launch** on the final screen, then **Sign in with Yandex**. Approve access in the browser. The release includes the application ClientID and saves the token in Windows Credential Manager.
 3. Choose a free drive letter and select **Connect**. Enable **Start when I sign in to Windows** to reconnect on logon.
 
@@ -16,7 +16,7 @@ Closing the window minimizes the app to the system tray. Use its menu to open th
 
 The aim is an always-available cloud drive with a small memory and disk footprint. YadClient fetches directory listings on first access. When you revisit a folder, it can show the previous listing immediately and refresh it in the background.
 
-The first read fetches up to 512 KiB. For sequential reads, YadClient combines adjacent blocks into requests of up to 4 MiB. Recently read ranges are cached on the local disk. The cache uses up to 64 MiB, tracks the cloud file version and is cleared when the drive disconnects. Edited files stay in a separate upload queue until Yandex confirms receipt.
+Reading a JPEG, TIFF or HEIF header fetches up to 64 KiB. Other formats use an initial block of up to 512 KiB. For sequential reads, YadClient combines adjacent blocks into requests of up to 4 MiB. Recently read ranges are cached on the local disk. The cache uses up to 64 MiB, tracks the cloud file version and is cleared when the drive disconnects. Edited files stay in a separate upload queue until Yandex confirms receipt.
 
 ### Tray memory usage
 

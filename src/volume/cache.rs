@@ -12,6 +12,7 @@ use std::sync::{Condvar, Mutex};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 const BLOCK_SIZE: u64 = 512 * 1024;
+const PHOTO_HEADER: u64 = 64 * 1024;
 const SEQUENTIAL_BLOCKS: usize = 8;
 const SLOTS: usize = 128;
 
@@ -22,9 +23,29 @@ struct Block {
     start: u64,
 }
 
+fn header_size(file: &Identity) -> u64 {
+    let extension = Path::new(&file.path)
+        .extension()
+        .and_then(|value| value.to_str());
+    if extension.is_some_and(|ext| {
+        ["jpg", "jpeg", "tif", "tiff", "heic", "heif"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    }) {
+        PHOTO_HEADER
+    } else {
+        BLOCK_SIZE
+    }
+}
+
 impl Block {
     fn end(&self) -> u64 {
-        (self.start + BLOCK_SIZE).min(self.size)
+        let end = if self.start == 0 {
+            header_size(&self.file)
+        } else {
+            (self.start / BLOCK_SIZE + 1) * BLOCK_SIZE
+        };
+        end.min(self.size)
     }
 
     fn length(&self) -> usize {
@@ -47,7 +68,7 @@ impl Slots {
                 && previous.end() == first.start
         });
         let mut blocks = vec![first];
-        if sequential {
+        if sequential && blocks[0].start >= BLOCK_SIZE {
             for _ in 1..SEQUENTIAL_BLOCKS {
                 let last = blocks.last().unwrap();
                 if last.end() == last.size {
@@ -141,7 +162,12 @@ impl ReadCache {
         mut out: &mut [u8],
     ) -> Result<()> {
         while !out.is_empty() {
-            let block_start = start / BLOCK_SIZE * BLOCK_SIZE;
+            let header = header_size(file);
+            let block_start = if (header..BLOCK_SIZE).contains(&start) {
+                header
+            } else {
+                start / BLOCK_SIZE * BLOCK_SIZE
+            };
             let block = Block {
                 file: file.clone(),
                 size,
@@ -181,7 +207,7 @@ impl ReadCache {
 
     fn fetch(&self, disk: &Disk, blocks: &[Block], offset: usize, out: &mut [u8]) -> Result<()> {
         let first = &blocks[0];
-        let mut input = disk.open_range(
+        let mut input = disk.open_listed_range(
             &first.file,
             first.size as i64,
             first.start as i64,

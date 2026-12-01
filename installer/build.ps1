@@ -17,7 +17,7 @@ try {
 
     # Включаем библиотеку времени выполнения MSVC в оба файла поставки.
     $env:CARGO_ENCODED_RUSTFLAGS = '-Ctarget-feature=+crt-static'
-    cargo build --locked --release --bins --target $triple --target-dir $output
+    cargo build --locked --release --lib --bins --target $triple --target-dir $output
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows executables.' }
 
     dotnet tool restore

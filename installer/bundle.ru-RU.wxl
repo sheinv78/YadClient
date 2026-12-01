@@ -58,7 +58,7 @@
   <String Id="FilesInUseTitle" Value="Открытые файлы" />
   <String Id="FilesInUseLabel" Value="Файлы программы используют следующие приложения" />
   <String Id="FilesInUseNetfxCloseRadioButton" Value="Закрыть приложения" />
-  <String Id="FilesInUseCloseRadioButton" Value="Закрыть приложения и попробовать перезапустить их" />
+  <String Id="FilesInUseCloseRadioButton" Value="Закрыть перечисленные приложения и продолжить установку" />
   <String Id="FilesInUseDontCloseRadioButton" Value="Оставить приложения открытыми и перезагрузить компьютер позднее" />
   <String Id="FilesInUseRetryButton" Value="Повторить" />
   <String Id="FilesInUseIgnoreButton" Value="Пропустить" />

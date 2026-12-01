@@ -3,12 +3,14 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
 use reqwest::{Method, StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const API: &str = "https://cloud-api.yandex.net/v1/disk";
 const PAGE_SIZE: usize = 200;
+
 const RESOURCE_FIELDS: &str = "type,name,path,size,created,modified,revision,md5";
 pub const ROOT: &str = "disk:/";
 
@@ -17,6 +19,7 @@ pub struct Disk {
     downloads: Client,
     base: String,
     authorization: HeaderValue,
+    listed_links: Mutex<DownloadLinks>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +55,34 @@ struct Folder {
 struct Page {
     offset: usize,
     total: usize,
-    items: Vec<Resource>,
+    items: Vec<ListedResource>,
+}
+
+#[derive(Deserialize)]
+struct ListedResource {
+    #[serde(flatten)]
+    resource: Resource,
+    file: Option<String>,
+}
+
+#[derive(Default)]
+struct DownloadLinks {
+    entries: HashMap<Identity, Option<Arc<str>>>,
+    order: VecDeque<Identity>,
+}
+
+impl DownloadLinks {
+    fn insert(&mut self, identity: Identity, href: String) {
+        if let Some(previous) = self.entries.get_mut(&identity) {
+            *previous = Some(href.into());
+            return;
+        }
+        if self.order.len() == 1024 {
+            self.entries.remove(&self.order.pop_front().unwrap());
+        }
+        self.order.push_back(identity.clone());
+        self.entries.insert(identity, Some(href.into()));
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +184,7 @@ impl Disk {
             downloads: builder().timeout(Duration::from_secs(600)).build()?,
             base: base.to_owned(),
             authorization,
+            listed_links: Mutex::default(),
         })
     }
 
@@ -337,7 +368,7 @@ impl Disk {
 
     pub fn list(&self, parent: &str) -> Result<Vec<Resource>> {
         let fields = format!(
-            "_embedded.offset,_embedded.total,{}",
+            "_embedded.offset,_embedded.total,_embedded.items.file,{}",
             RESOURCE_FIELDS
                 .split(',')
                 .map(|field| format!("_embedded.items.{field}"))
@@ -370,7 +401,12 @@ impl Disk {
                 );
             }
             expected_total = Some(page.total);
-            for entry in page.items {
+            let mut links = self.listed_links.lock().unwrap();
+            for ListedResource {
+                resource: entry,
+                file,
+            } in page.items
+            {
                 let expected = format!("{}/{}", parent.trim_end_matches('/'), entry.name);
                 if entry.name.is_empty()
                     || entry.name.contains('/')
@@ -380,6 +416,13 @@ impl Disk {
                     return Err(format!("Invalid or duplicate directory entry in {parent}").into());
                 }
                 entry.length()?;
+                if let Some(href) = file
+                    && entry.md5.as_ref().is_some_and(|md5| {
+                        md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                {
+                    links.insert(entry.identity(), href);
+                }
                 entries.push(entry);
             }
             if entries.len() == page.total {
@@ -409,14 +452,64 @@ impl Disk {
         if current.identity() != *identity || current.length()? != size {
             return Err("The cloud file has changed; waiting for a directory refresh".into());
         }
+        let response = self.download_range(&link.href, start, end)?;
+        Self::validate_range(response, size, start, end)
+    }
+
+    fn download_range(&self, href: &str, start: i64, end: i64) -> Result<Response> {
         // Ссылка подписана Яндексом. Заголовок OAuth нужен только серверу API.
-        let url = Url::parse(&link.href).map_err(|_| "Invalid download URL")?;
-        let response = self
+        let url = Url::parse(href).map_err(|_| "Invalid download URL")?;
+        Ok(self
             .downloads
             .get(url)
             .header(RANGE, format!("bytes={start}-{}", end - 1))
             .send()
-            .map_err(|e| e.without_url())?;
+            .map_err(|e| e.without_url())?)
+    }
+
+    pub fn open_listed_range(
+        &self,
+        identity: &Identity,
+        size: i64,
+        start: i64,
+        end: i64,
+    ) -> Result<Response> {
+        if !(0 <= start && start < end && end <= size) {
+            return Err("Invalid file range".into());
+        }
+        let href = self
+            .listed_links
+            .lock()
+            .unwrap()
+            .entries
+            .get(identity)
+            .cloned()
+            .flatten();
+        if let Some(ref href) = href
+            && let Ok(response) = self.download_range(href, start, end)
+            && response.status().is_success()
+        {
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim_matches('"'));
+            if etag.is_some_and(|tag| tag.eq_ignore_ascii_case(&identity.version)) {
+                return Self::validate_range(response, size, start, end);
+            }
+        }
+        if let Some(href) = href
+            && let Some(entry) = self.listed_links.lock().unwrap().entries.get_mut(identity)
+            && entry
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &href))
+        {
+            *entry = None;
+        }
+        self.open_range(identity, size, start, end)
+    }
+
+    fn validate_range(response: Response, size: i64, start: i64, end: i64) -> Result<Response> {
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {
                 let expected = format!("bytes {start}-{}/{size}", end - 1);
@@ -446,4 +539,45 @@ impl Disk {
             status => Err(format!("Download server returned HTTP {status}").into()),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads a sample file from YADCLIENT_TEST_PHOTO_FOLDER on the signed-in account"]
+fn listed_download_link_reads_the_expected_photo_version() -> Result<()> {
+    let disk = Disk::new(&crate::credentials::read()?)?;
+    let directory = std::env::var("YADCLIENT_TEST_PHOTO_FOLDER")?;
+    let photo = disk
+        .list(&directory)?
+        .into_iter()
+        .find(|r| r.kind == Kind::File && r.length().unwrap_or(0) > 0)
+        .ok_or("No downloadable file in the sample directory")?;
+    let href = disk
+        .listed_links
+        .lock()
+        .unwrap()
+        .entries
+        .get(&photo.identity())
+        .cloned()
+        .flatten()
+        .ok_or("No link in directory response")?;
+    let response = disk.download_range(&href, 0, 1)?;
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok());
+    eprintln!(
+        "Listing includes a link; range status {}; ETag matches MD5: {}",
+        response.status(),
+        etag.is_some_and(|v| Some(v.trim_matches('"')) == photo.md5.as_deref())
+    );
+    let mut from_listing = [0; 1];
+    let mut from_download = [0; 1];
+    let size = photo.length()?;
+    disk.open_listed_range(&photo.identity(), size, 0, 1)?
+        .read_exact(&mut from_listing)?;
+    disk.open_range(&photo.identity(), size, 0, 1)?
+        .read_exact(&mut from_download)?;
+    assert_eq!(from_listing, from_download);
+    Ok(())
 }

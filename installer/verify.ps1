@@ -53,7 +53,8 @@ function Assert-Version([string]$Expected) {
 function Invoke-Installer([string]$Action, [string]$Source, [string]$Step, [int[]]$Expected = @(0)) {
     $log = Join-Path $scratch "$Step.log"
     $arguments = "/$Action `"$Source`" /qn /norestart /l*v `"$log`""
-    $run = Start-Process msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    $run = Start-Process msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    if (!$run.WaitForExit(180000)) { throw "$Step timed out. Log: $log" }
     if ($run.ExitCode -notin $Expected) {
         Get-Content -LiteralPath $log | Select-String 'Return value 3' -Context 8,1 | Out-Host
         throw "$Step failed with exit code $($run.ExitCode). Log: $log"
@@ -65,6 +66,17 @@ function Assert-SameFile([string]$Source, [string]$Copy) {
     if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Copy).Hash) {
         throw "Installed file differs from its source: $Copy"
     }
+}
+
+function Wait-ForDesktop([int]$PreviousId = 0) {
+    $expected = Join-Path $installed 'yadclient-gui.exe'
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        $apps = @(Get-Process yadclient-gui -ErrorAction SilentlyContinue | Where-Object Path -eq $expected)
+        if ($apps.Count -eq 1 -and $apps[0].Id -ne $PreviousId -and $apps[0].WaitForInputIdle(5000)) { return $apps[0] }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The installed desktop client did not start or was not replaced.'
 }
 
 # Проверка создаёт профиль с настройками и проходит настоящий цикл установки Windows Installer.
@@ -93,11 +105,14 @@ try {
 
     Invoke-Installer i $previous install
     Assert-Version '0.0.1'
+    if (Get-Process yadclient-gui -ErrorAction SilentlyContinue) { throw 'Quiet setup started the desktop client.' }
     if (!(Test-Path -LiteralPath $runKey)) { $null = New-Item -Path $runKey }
     Set-ItemProperty -LiteralPath $runKey -Name YadClient -Value $guiCommand
+    Start-Process (Join-Path $installed 'yadclient-gui.exe') -ArgumentList '--startup' -WindowStyle Hidden
+    $original = Wait-ForDesktop
     Invoke-Installer i $package upgrade
     Assert-Version $version
-    if (Get-Process yadclient-gui -ErrorAction SilentlyContinue) { throw 'Quiet setup started the desktop client.' }
+    $restored = Wait-ForDesktop $original.Id
     if ((Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient) -cne $guiCommand) {
         throw 'Upgrade changed the startup command.'
     }
@@ -106,6 +121,11 @@ try {
 
     $cli = Join-Path $installed 'yadclient.exe'
     $gui = Join-Path $installed 'yadclient-gui.exe'
+    Remove-Item -LiteralPath $cli
+    Invoke-Installer fa $package repairRunning
+    $repaired = Wait-ForDesktop $restored.Id
+    & $cli installer-stop
+    if ($LASTEXITCODE -ne 0 -or !$repaired.WaitForExit(10000)) { throw 'Could not stop the repaired client.' }
     Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
     Assert-SameFile (Join-Path $binaries 'yadclient-gui.exe') $gui
     Assert-SameFile (Join-Path $binaries 'WinFsp.msi') (Join-Path $installed 'WinFsp.msi')
@@ -136,6 +156,7 @@ try {
 
     Remove-Item -LiteralPath $cli
     Invoke-Installer fa $package repair
+    if (Get-Process yadclient-gui -ErrorAction SilentlyContinue) { throw 'Repair unexpectedly launched the desktop client.' }
     Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
     Invoke-Installer x $package uninstall
     if ((Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).YadClient) {

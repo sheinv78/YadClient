@@ -4,6 +4,7 @@ mod credentials;
 mod disk;
 mod drive;
 mod i18n;
+mod installer;
 mod instance;
 mod journal;
 mod names;

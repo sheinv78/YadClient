@@ -777,6 +777,11 @@ fn existing_window(instance: &crate::instance::Instance) -> Option<HWND> {
 }
 
 pub(crate) fn stop_installed() -> Result<()> {
+    let expected = std::env::current_exe()?.with_file_name("yadclient-gui.exe");
+    stop_installed_at(&expected).map(|_| ())
+}
+
+pub(crate) fn stop_installed_at(expected: &std::path::Path) -> Result<bool> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::*;
     let instance = crate::instance::Instance::profile()?;
@@ -800,25 +805,25 @@ pub(crate) fn stop_installed() -> Result<()> {
             return Err(io::Error::last_os_error().into());
         }
         let actual = std::path::PathBuf::from(OsString::from_wide(&path[..length as usize]));
-        let expected = std::env::current_exe()?.with_file_name("yadclient-gui.exe");
         if actual != expected {
-            return Ok(());
+            return Ok(false);
         }
         post_action(window, EXIT);
         if unsafe { WaitForSingleObject(process.as_raw_handle(), 90000) } != WAIT_OBJECT_0 {
             return Err("The desktop client is still closing".into());
         }
+        return Ok(true);
     } else if instance.console_running()? {
         runtime::stop_volume()?;
         for _ in 0..900 {
             if !instance.console_running()? {
-                return Ok(());
+                return Ok(false);
             }
             thread::sleep(Duration::from_millis(100));
         }
         return Err("The console client is still closing".into());
     }
-    Ok(())
+    Ok(false)
 }
 
 fn run() -> Result<()> {

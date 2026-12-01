@@ -22,12 +22,16 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchClient" Order="1"
                Condition='WIXUI_EXITDIALOGOPTIONALCHECKBOX = "1" AND NOT Installed AND NOT REMOVE AND UILevel = 5' />
     </UI>
-    <CustomAction Id="StopInstalledClient" FileRef="ConsoleExe" ExeCommand="installer-stop"
+    <Binary Id="Maintenance" SourceFile="!(bindpath.Binaries)\yadclient.dll" />
+    <CustomAction Id="StopInstalledClient" BinaryRef="Maintenance" DllEntry="PrepareYadClient"
                   Execute="immediate" Impersonate="yes" Return="check" />
+    <CustomAction Id="ResumeDesktop" FileRef="DesktopExe" ExeCommand="--startup"
+                  Execute="immediate" Impersonate="yes" Return="asyncNoWait" />
     <CustomAction Id="CleanupUserIntegration" FileRef="ConsoleExe" ExeCommand="uninstall-cleanup"
                   Execute="deferred" Impersonate="yes" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="StopInstalledClient" Before="InstallValidate" Condition='Installed AND REMOVE~="ALL" AND ?Client=3' />
+      <Custom Action="StopInstalledClient" Before="InstallValidate" Condition='(Installed OR WIX_UPGRADE_DETECTED) AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="ResumeDesktop" After="InstallFinalize" Condition='YadDesktopWasRunning AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="CleanupUserIntegration" Before="RemoveFiles"
               Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ?Client=3' />
     </InstallExecuteSequence>

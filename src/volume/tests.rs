@@ -5,6 +5,51 @@ use crate::tests::{
 };
 
 #[test]
+fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let photo = Path::new("camera.JPG");
+    let remote = "disk:/camera.JPG";
+    let bytes: Vec<_> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.listing_links = true;
+        state.files.insert(remote.into(), Some(bytes.clone()));
+    }
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let node = volume
+        .lookup(&mut volume.namespace.lock().unwrap(), photo)
+        .unwrap();
+    let before = server.state.lock().unwrap().requests;
+    let mut buffer = vec![0; 4096];
+    for offset in [0, 512, 16_384] {
+        assert_eq!(volume.read(&node, offset as i64, &mut buffer), Ok(4096));
+        assert_eq!(buffer, bytes[offset..offset + 4096]);
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.requests - before, 1);
+        assert_eq!(state.bytes_requested, 65_536);
+        state.expired_links = true;
+    }
+    for offset in [65_535, 524_287] {
+        assert_eq!(volume.read(&node, offset as i64, &mut buffer), Ok(4096));
+        assert_eq!(buffer, bytes[offset..offset + 4096]);
+    }
+    let fresh = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let old = fresh
+        .lookup(&mut fresh.namespace.lock().unwrap(), photo)
+        .unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.expired_links = false;
+        state.files.get_mut(remote).unwrap().as_mut().unwrap()[0] ^= 0xff;
+    }
+    assert!(fresh.read(&old, 0, &mut buffer).is_err());
+    Ok(())
+}
+
+#[test]
 fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();

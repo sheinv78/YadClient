@@ -22,6 +22,8 @@ pub struct State {
     pub pages: Vec<usize>,
     pub wrong_range: bool,
     pub ignore_range: bool,
+    pub listing_links: bool,
+    pub expired_links: bool,
     pub fail_listing: bool,
     pub fail_move: bool,
     pub async_writes: bool,
@@ -60,6 +62,8 @@ impl Server {
             pages: Vec::new(),
             wrong_range: false,
             ignore_range: false,
+            listing_links: false,
+            expired_links: false,
             fail_listing: false,
             fail_move: false,
             async_writes: false,
@@ -164,6 +168,9 @@ fn respond(
             !headers.contains_key("authorization"),
             "OAuth was forwarded to the download server"
         );
+        if pairs.contains_key("listed") && state.expired_links {
+            return send(stream, "403 Forbidden", "", b"");
+        }
         let data = state.files.get(path).unwrap().as_ref().unwrap();
         state.downloads += 1;
         if state.ignore_range {
@@ -175,8 +182,9 @@ fn respond(
         let end = end.parse::<usize>().unwrap();
         state.bytes_requested += end + 1 - start;
         let header_start = if state.wrong_range { start + 1 } else { start };
+        let digest = crate::journal::copy_digest(&data[..], io::sink()).unwrap();
         let extra = format!(
-            "Content-Range: bytes {header_start}-{end}/{}\r\n",
+            "Content-Range: bytes {header_start}-{end}/{}\r\nETag: \"{digest}\"\r\n",
             data.len()
         );
         return send(stream, "206 Partial Content", &extra, &data[start..=end]);
@@ -301,7 +309,22 @@ fn respond(
                 .files
                 .iter()
                 .filter(|(p, _)| p.rsplit_once('/').unwrap().0 == parent)
-                .map(|(p, data)| resource(p, data.as_ref(), state.revision))
+                .map(|(p, data)| {
+                    let mut item = resource(p, data.as_ref(), state.revision);
+                    if data.is_some()
+                        && state.listing_links
+                        && pairs["fields"]
+                            .split(',')
+                            .any(|f| f == "_embedded.items.file")
+                    {
+                        let mut link = url.join("/content").unwrap();
+                        link.query_pairs_mut()
+                            .append_pair("path", p)
+                            .append_pair("listed", "1");
+                        item["file"] = json!(link.as_str());
+                    }
+                    item
+                })
                 .collect::<Vec<_>>();
             json!({"_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(2).collect::<Vec<_>>()}})
         }
