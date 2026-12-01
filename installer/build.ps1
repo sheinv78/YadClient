@@ -19,8 +19,11 @@ try {
 
     dotnet tool restore
     if ($LASTEXITCODE -ne 0) { throw 'Could not restore WiX.' }
-    dotnet wix extension add -g WixToolset.UI.wixext/5.0.2
-    if ($LASTEXITCODE -ne 0) { throw 'Could not restore the WiX dialog library.' }
+    foreach ($line in Get-Content -LiteralPath "$PSScriptRoot/extensions.rsp") {
+        $extension = $line -replace '^-ext\s+', ''
+        dotnet wix extension add -g $extension
+        if ($LASTEXITCODE -ne 0) { throw "Could not restore $extension." }
+    }
     $binaries = Join-Path $output "$triple/release"
     $msi = Join-Path $output "YadClient-$version-x64.msi"
     & "$PSScriptRoot/package.ps1" -Version $version -Culture ru-RU -Binaries $binaries -OutputFile $msi

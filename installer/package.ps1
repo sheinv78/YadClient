@@ -13,7 +13,8 @@ $license = Join-Path $Binaries 'license.rtf'
 $lines = Get-Content -LiteralPath (Join-Path $root 'LICENSE') -Raw
 $body = ($lines.Trim() -replace '\\','\\' -replace '([{}])','\$1' -replace '\r?\n\r?\n','\par\par ' -replace '\r?\n',' ')
 [IO.File]::WriteAllText($license, "{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs18 $body}", [Text.Encoding]::ASCII)
-dotnet tool run wix -- build -arch x64 -ext WixToolset.UI.wixext/5.0.2 -culture $Culture -loc "installer/$Culture.wxl" `
+dotnet tool run wix -- build -arch x64 '@installer/extensions.rsp' `
+    -culture $Culture -loc "installer/$Culture.wxl" `
     -d "ProductVersion=$Version" -b "Binaries=$Binaries" `
     -intermediateFolder $scratch -pdbtype none -o $OutputFile installer/Package.wxs
 if ($LASTEXITCODE -ne 0) { throw "Could not build the $Culture MSI." }
