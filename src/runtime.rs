@@ -254,7 +254,7 @@ pub(crate) fn desktop_session(
     let existing = cloud::binding(&path)?;
     if existing.is_some() && requested.mode == MountMode::Drive {
         // После аварийного выхода старая буква могла уже перейти другому устройству.
-        cloud::present_at(&path, &path)?;
+        cloud::restore_presentation(&path)?;
     }
     if existing.is_none() && fs::read_dir(&path)?.next().transpose()?.is_some() {
         return Err(Text::EmptyFolderRequired.into());
@@ -282,9 +282,6 @@ pub(crate) fn desktop_session(
             if requested.mode == MountMode::Drive && drive.is_none() {
                 drive = Some(Drive::mount(requested.letter, &path)?);
             }
-            if drive.is_some() {
-                cloud::present_at(&path, &Drive::path(requested.letter))?;
-            }
             requested.resume = true;
             requested.previous = current.clone();
             requested.save_in(storage)?;
@@ -304,9 +301,6 @@ pub(crate) fn desktop_session(
         },
         report,
     );
-    if drive.is_some() && cloud::binding(&path)?.is_some() {
-        cloud::present_at(&path, &path)?;
-    }
     if !committed
         && existing.is_none()
         && fs::read_dir(&path)?.next().is_none()
@@ -666,7 +660,7 @@ pub fn uninstall_cleanup() -> Result<()> {
     {
         let cancelled = AtomicBool::new(false);
         let _lock = StopEvent::new(&path, &cancelled)?;
-        cloud::present_at(&path, &path)?;
+        cloud::restore_presentation(&path)?;
         let root = PreviousRoot {
             path,
             account: binding.account,

@@ -101,6 +101,7 @@ messages! {
     AsDrive => ("Подключить как диск", "Mount as a drive"),
     AtLogon => ("Запускать при входе в Windows", "Start when I sign in to Windows"),
     OpenDrive => ("Открыть диск", "Open drive"),
+    FileStatus => ("Показать состояния файлов", "Show file sync status"),
     DriveOccupied => ("Буква диска занята. Выберите другую букву.", "This drive letter is in use. Choose another letter."),
     FolderOverlap => ("Выберите отдельную рабочую папку вне прежней папки и каталога настроек.", "Choose a separate working folder outside the previous folder and the settings directory."),
     FolderPending => ("В прежней папке есть несинхронизированные изменения или недоступные файлы. Сначала завершите её синхронизацию.", "The previous folder has pending changes or inaccessible files. Finish syncing it first."),

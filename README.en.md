@@ -42,7 +42,7 @@ Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Ch
 3. Choose a working folder and select **Connect**. New profiles have **Mount as a drive** enabled and suggest `Y:` when available. Choose another letter or clear the checkbox to use the folder on its own. Both paths show the same files. File Explorer reports the free space on the local volume that holds the working folder.
 4. Enable **Start when I sign in to Windows** to start in the notification area and reconnect at sign-in. If you paused sync, resume it from the window or tray menu.
 
-File Explorer shows the selected folder under its own name with the YadClient icon in the navigation pane. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync. If the folder was already connected, it appears in the navigation pane the next time sync starts.
+To see sync status, open the working folder with the YadClient icon in the File Explorer navigation pane. In drive mode, **Show file sync status** in the tray menu also opens this folder. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync.
 
 If YadClient is already running from a build folder, choose **Exit** from its tray menu and open the installed copy from **Start**. It picks up your saved settings and account. Uninstalling via **Installed apps** removes this installation’s startup entry and drive letter. Your working folder and settings are preserved.
 

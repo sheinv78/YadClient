@@ -53,6 +53,7 @@ const HIDE: i32 = 1020;
 const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
 const RESET_TRAY: i32 = 1023;
+const FILE_STATUS: i32 = 1024;
 const ACTION: u32 = WM_APP + 1;
 const TRAY_CALLBACK: u32 = WM_APP + 2;
 const WAKE: u32 = WM_APP + 3;
@@ -662,6 +663,9 @@ impl App {
                     self.settings.folder.clone()
                 };
                 shell_open(self.window, w!("explore"), path.as_os_str())?
+            }
+            FILE_STATUS if self.bound => {
+                shell_open(self.window, w!("explore"), self.settings.folder.as_os_str())?
             }
             TOGGLE if self.signed && !self.stopping() && !self.quitting => {
                 if self.cancel.is_some() {

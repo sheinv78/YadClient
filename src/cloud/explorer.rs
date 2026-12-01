@@ -201,14 +201,14 @@ pub(super) fn unregister(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn present_at(root: &Path, visible: &Path) -> Result<()> {
+pub(crate) fn restore_presentation(root: &Path) -> Result<()> {
     let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     let sid = user_sid()?;
     let id = root_id(root, &sid)?;
     let key = format!(
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}\UserSyncRoots"
     );
-    let path = shell_path(visible);
+    let path = shell_path(root);
     if registered_value_matches(&key, &sid, &path) {
         return Ok(());
     }

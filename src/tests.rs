@@ -100,7 +100,7 @@ fn external_read(path: &Path) -> Vec<u8> {
     output.stdout
 }
 
-fn explorer_state(path: &Path) -> Result<u32> {
+fn explorer_property(path: &Path, property: &str) -> Result<u32> {
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", r#"
             $ErrorActionPreference = 'Stop'
@@ -108,10 +108,13 @@ fn explorer_state(path: &Path) -> Result<u32> {
             $shell = New-Object -ComObject Shell.Application
             $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($path))
             $item = $folder.ParseName([IO.Path]::GetFileName($path))
-            if ($null -eq $item.ExtendedProperty('System.StorageProviderUIStatus')) { throw 'Empty Explorer status column' }
-            [Console]::Write($item.ExtendedProperty('System.StorageProviderState'))
+            if ($env:YADCLIENT_TEST_PROPERTY -eq 'System.StorageProviderState' -and $null -eq $item.ExtendedProperty('System.StorageProviderUIStatus')) { throw 'Empty Explorer status column' }
+            $value = $item.ExtendedProperty($env:YADCLIENT_TEST_PROPERTY)
+            if ($null -eq $value) { throw 'Missing file property' }
+            [Console]::Write($value)
         "#])
         .env("YADCLIENT_TEST_FILE", path)
+        .env("YADCLIENT_TEST_PROPERTY", property)
         .output()?;
     assert!(
         output.status.success(),
@@ -124,7 +127,7 @@ fn explorer_state(path: &Path) -> Result<u32> {
 fn wait_for_explorer_state(path: &Path, expected: &[u32]) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let state = explorer_state(path)?;
+        let state = explorer_property(path, "System.StorageProviderState")?;
         if expected.contains(&state) {
             return Ok(());
         }
@@ -631,12 +634,22 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
                 cloud::location_id(&first.0).unwrap()
             );
             assert_eq!(server.state.lock().unwrap().downloads, 0);
-            wait_for_explorer_state(&alias.join(&remote_file), &[1]).unwrap();
+            // Корень диска должен открываться через оболочку, включая свойства файлов первого уровня.
+            let top = alias.join("untouched.txt");
+            let flags = explorer_property(&top, "System.FilePlaceholderStatus").unwrap();
+            assert_ne!(flags & 8, 0);
+            assert_eq!(flags & 2, 0);
+            assert_eq!(external_read(&top), b"cloud only");
+            assert_ne!(
+                explorer_property(&top, "System.FilePlaceholderStatus").unwrap() & 2,
+                0
+            );
+            wait_for_explorer_state(&first.0.join(&remote_file), &[1]).unwrap();
             assert_eq!(
                 external_read(&alias.join(&remote_file)),
                 server.state.lock().unwrap().files[FILE].clone().unwrap()
             );
-            wait_for_explorer_state(&alias.join(&remote_file), &[2]).unwrap();
+            wait_for_explorer_state(&first.0.join(&remote_file), &[2]).unwrap();
             fs::write(alias.join("from-drive.txt"), b"through the drive").unwrap();
             wrote = true;
         },

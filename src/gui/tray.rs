@@ -1,4 +1,4 @@
-use super::{EXIT, OPEN, SHOW, TOGGLE, TRAY_CALLBACK};
+use super::{EXIT, FILE_STATUS, OPEN, SHOW, TOGGLE, TRAY_CALLBACK};
 use crate::{
     Result,
     i18n::{Language, Text},
@@ -97,6 +97,7 @@ impl Tray {
                 OPEN,
                 language.text(open.unwrap_or(Text::OpenFolder)),
             ),
+            (MF_STRING, FILE_STATUS, language.text(Text::FileStatus)),
             (toggle_flags, TOGGLE, action),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, EXIT, language.text(Text::Exit)),
@@ -104,6 +105,9 @@ impl Tray {
         let mut position = POINT { x: 0, y: 0 };
         unsafe {
             for (flags, id, label) in items {
+                if id == FILE_STATUS && !matches!(open, Some(Text::OpenDrive)) {
+                    continue;
+                }
                 AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
             }
             SetMenuDefaultItem(menu, SHOW as u32, 0);
