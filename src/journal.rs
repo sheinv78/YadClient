@@ -45,7 +45,7 @@ impl Journal {
     pub fn open(directory: PathBuf, account: &str) -> Result<Self> {
         fs::create_dir_all(&directory)?;
         let state: State = match File::open(directory.join("catalog.json")) {
-            Ok(file) => serde_json::from_reader(file)?,
+            Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => State {
                 account: account.into(),
                 files: BTreeMap::new(),

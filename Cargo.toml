@@ -21,5 +21,6 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

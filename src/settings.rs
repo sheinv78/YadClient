@@ -25,7 +25,7 @@ impl Settings {
 
     pub fn load() -> Result<Self> {
         match fs::File::open(Self::file()?) {
-            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 folder: PathBuf::from(
                     std::env::var_os("USERPROFILE").ok_or("USERPROFILE is missing")?,

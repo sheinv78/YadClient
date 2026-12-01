@@ -1,5 +1,5 @@
 use super::location_id;
-use crate::Result;
+use crate::{Result, wide};
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -12,11 +12,15 @@ use windows::Storage::Provider::{
 };
 use windows::Storage::StorageFolder;
 use windows::core::{GUID, HSTRING};
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Globalization::lstrlenW;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -55,9 +59,9 @@ fn user_sid() -> io::Result<String> {
     Ok(value)
 }
 
-fn root_id(path: &Path) -> Result<HSTRING> {
+fn root_id(path: &Path, sid: &str) -> Result<String> {
     let (file, volume) = location_id(path)?;
-    Ok(format!("YadClient!{}!{volume:08x}-{file:016x}", user_sid()?).into())
+    Ok(format!("YadClient!{sid}!{volume:08x}-{file:016x}"))
 }
 
 // Проводник использует обычный путь DOS или UNC, в том числе после canonicalize.
@@ -93,16 +97,49 @@ fn lookup(id: &HSTRING) -> Result<Option<StorageProviderSyncRootInfo>> {
     Ok(None)
 }
 
-pub(super) fn register(path: &Path, identity: &[u8]) -> Result<()> {
-    let id = root_id(path)?;
-    let folder = StorageFolder::GetFolderFromPathAsync(&shell_path(path))?.join()?;
-    let name = folder.Name()?;
+fn registered_value_matches(key: &str, name: &str, expected: &[u16]) -> bool {
+    let mut buffer = vec![0u16; expected.len() + 1];
+    let capacity = size_of_val(buffer.as_slice()) as u32;
+    let mut length = capacity;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    result == ERROR_SUCCESS && length == capacity && buffer.strip_suffix(&[0]) == Some(expected)
+}
+
+pub(super) fn register(path: &Path, identity: &[u8], existing_root: bool) -> Result<()> {
+    let sid = user_sid()?;
+    let id = root_id(path, &sid)?;
+    let folder_path = shell_path(path);
     let executable = std::env::current_exe()?;
     let gui = executable.with_file_name("yadclient-gui.exe");
     let executable = if gui.is_file() { gui } else { executable };
     let mut icon = shell_path(&executable).to_os_string();
     icon.push(",-102");
     let icon = HSTRING::from(icon.as_os_str());
+    // У подключённой папки Cloud Files уже проверил владельца и идентификатор.
+    // Загружаем службы регистрации Проводника только при расхождении записей.
+    if existing_root && let Some(name) = path.file_name() {
+        let key =
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}");
+        if registered_value_matches(&key, "DisplayNameResource", &HSTRING::from(name))
+            && registered_value_matches(&key, "IconResource", &icon)
+            && registered_value_matches(&format!(r"{key}\UserSyncRoots"), &sid, &folder_path)
+        {
+            return Ok(());
+        }
+    }
+    let id = HSTRING::from(id);
+    let folder = StorageFolder::GetFolderFromPathAsync(&folder_path)?.join()?;
+    let name = folder.Name()?;
     let context = CryptographicBuffer::CreateFromByteArray(identity)?;
     if let Some(previous) = lookup(&id)?
         && previous.Path()?.Path()? == folder.Path()?
@@ -137,7 +174,7 @@ pub(super) fn register(path: &Path, identity: &[u8]) -> Result<()> {
 }
 
 pub(super) fn unregister(path: &Path) -> Result<bool> {
-    let id = root_id(path)?;
+    let id = HSTRING::from(root_id(path, &user_sid()?)?);
     if lookup(&id)?.is_none() {
         return Ok(false);
     }

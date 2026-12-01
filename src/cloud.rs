@@ -39,6 +39,10 @@ fn open_attributes(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
+pub fn open_entry(path: &Path) -> io::Result<File> {
+    open_attributes(path, 0, SHARE_ALL)
+}
+
 fn tag_info(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut tag = unsafe { zeroed::<FILE_ATTRIBUTE_TAG_INFO>() };
     if unsafe {
@@ -61,7 +65,7 @@ fn not_cloud_file(hr: i32) -> bool {
 }
 
 fn root_identity(path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = open_attributes(path, 0, SHARE_ALL)?;
+    let file = open_entry(path)?;
     let tag = tag_info(&file)?;
     if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(Text::DirectoryRequired.into());
@@ -134,7 +138,7 @@ fn register(path: &Path, account: &str) -> Result<Binding> {
             return Err(Text::FolderBelongsToOtherAccount.into());
         }
         // Сохраняем идентификатор NTFS и поколение журнала при обновлении старого клиента.
-        explorer::register(path, &identity)?;
+        explorer::register(path, &identity, true)?;
         return Ok(existing);
     }
     if fs::read_dir(path)?.next().transpose()?.is_some() {
@@ -152,7 +156,7 @@ fn register(path: &Path, account: &str) -> Result<Binding> {
         binding.generation.as_bytes(),
     ]
     .concat();
-    explorer::register(path, &identity)?;
+    explorer::register(path, &identity, false)?;
     Ok(binding)
 }
 
@@ -343,7 +347,7 @@ pub struct LocalEntry {
     pub in_sync: bool,
 }
 
-fn read_entry(file: &File) -> Result<Option<LocalEntry>> {
+pub fn read_entry(file: &File) -> Result<Option<LocalEntry>> {
     // В другом процессе Windows может скрывать облачный тег в атрибутах файла.
     let mut buffer = [0u64; (size_of::<CF_PLACEHOLDER_BASIC_INFO>() + MAX_IDENTITY).div_ceil(8)];
     let mut used = 0;
@@ -374,10 +378,6 @@ fn read_entry(file: &File) -> Result<Option<LocalEntry>> {
         identity: serde_json::from_slice(&bytes[start..])?,
         in_sync: info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC,
     }))
-}
-
-pub fn local_entry(path: &Path) -> Result<Option<LocalEntry>> {
-    read_entry(&open_attributes(path, 0, SHARE_ALL)?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -452,7 +452,7 @@ pub fn file_info(file: &File) -> io::Result<(u64, u32)> {
 }
 
 pub fn location_id(path: &Path) -> Result<(u64, u32)> {
-    Ok(file_info(&open_attributes(path, 0, SHARE_ALL)?)?)
+    Ok(file_info(&open_entry(path)?)?)
 }
 
 pub fn stable_file(path: &Path, directory: bool) -> io::Result<File> {

@@ -242,6 +242,23 @@ fn explorer_upgrades_a_legacy_root_and_reports_file_states() -> Result<()> {
         id
     );
     drop(again);
+    // При переносе программы новая сборка должна исправить устаревший путь к значку.
+    let registration = StorageProviderSyncRootManager::GetSyncRootInformationForId(&id)?;
+    let icon = registration.IconResource()?;
+    let old_icon = format!("{},0", std::env::current_exe()?.display()).into();
+    registration.SetIconResource(&old_icon)?;
+    StorageProviderSyncRootManager::Register(&registration)?;
+    assert_eq!(
+        StorageProviderSyncRootManager::GetSyncRootInformationForId(&id)?.IconResource()?,
+        old_icon
+    );
+    let moved = cloud::Connection::open(&root.0, server.disk(), "12345")?;
+    assert_eq!(
+        StorageProviderSyncRootManager::GetSyncRootInformationForId(&id)?.IconResource()?,
+        icon
+    );
+    assert_eq!(cloud::location_id(&projected)?, original_file);
+    drop(moved);
     cloud::detach(&root.0)?;
     assert!(StorageProviderSyncRootManager::GetSyncRootInformationForId(&id).is_err());
     assert!(cloud::binding(&root.0)?.is_none());

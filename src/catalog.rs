@@ -21,13 +21,14 @@ struct Local {
 
 impl Local {
     fn inspect(path: &Path) -> Result<Option<Self>> {
-        let metadata = fs::symlink_metadata(path)?;
-        let placeholder = cloud::local_entry(path)?;
+        let file = cloud::open_entry(path)?;
+        let metadata = file.metadata()?;
+        let placeholder = cloud::read_entry(&file)?;
         if placeholder.is_none() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(None);
         }
         Ok(Some(Self {
-            file_id: cloud::location_id(path)?.0,
+            file_id: cloud::file_info(&file)?.0,
             modified: metadata.last_write_time(),
             size: metadata.file_size(),
             dir: metadata.is_dir(),
