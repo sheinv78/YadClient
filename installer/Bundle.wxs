@@ -5,7 +5,7 @@
           UpgradeCode="F079CD24-1173-401B-9D24-40DB3297C4AF" IconSourceFile="assets/yadclient.ico">
     <BootstrapperApplication>
       <?if $(BundleCulture) = ru-RU ?>
-      <bal:WixStandardBootstrapperApplication LocalizationFile="installer/bundle.ru-RU.wxl" Theme="hyperlinkLicense" LogoFile="assets/yadclient.png"
+      <bal:WixStandardBootstrapperApplication LocalizationFile="installer/bundle.ru-RU.wxl" Theme="hyperlinkLicense" ThemeFile="$(BundleTheme)" LogoFile="assets/yadclient.png"
           LicenseUrl="https://github.com/sheinv78/YadClient/blob/main/LICENSE"
           LaunchTarget="[LocalAppDataFolder]Programs\YadClient\yadclient-gui.exe"
           SuppressOptionsUI="yes" ShowVersion="yes" />
