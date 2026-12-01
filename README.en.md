@@ -6,9 +6,32 @@ YadClient connects Yandex Disk to a separate folder in Windows File Explorer. Yo
 
 ## Why YadClient?
 
-I wanted to choose my Yandex Disk folder, edit files directly in File Explorer and leave sync running all day. The desktop and command-line executables together take up less than 5 MiB on disk.
+I wanted to choose my Yandex Disk folder, edit files directly in File Explorer and leave sync running all day.
 
-On one Windows 11 PC, YadClient used about **5 MiB of private RAM** while idle, compared with about **16 MiB** for the official Yandex Disk client. Including shared pages, YadClient’s total working set was 30 MiB in one run and 75 MiB in the other. The official client was close to 74 MiB in both runs.
+### Benchmarks
+
+The desktop and command-line executables in the `release` build have a combined size of **4.84 MiB**. All measurements were taken on one Windows 11 x64 PC (build 26300.10075).
+
+| Operation | Median | Samples after warm-up |
+|---|---:|---:|
+| From launch to a responsive window in a profile with no folder connected | 71 ms | 21 |
+| Checking a folder with `status` (783 entries, empty sync queue) | 89 ms | 15 |
+| Opening and reading a 53-byte file cached by YadClient | 0.034 ms | 101 |
+| Opening and reading an ordinary file of the same size on the same NTFS volume | 0.028 ms | 101 |
+
+| Idle memory, MiB | YadClient | Yandex Disk 4.30.3.5933 |
+|---|---:|---:|
+| Private pages resident in RAM | 4.9 | 16.0 |
+| Private committed memory (`Private Bytes`) | 6.3 | 83.0 |
+| Total working set with the YadClient window open | 29.9 | 73.6 |
+| Total working set with YadClient in the system tray (two runs) | 30.2 and 75.0 | 73.8 and 73.7 |
+
+<details>
+<summary>How memory was measured</summary>
+
+Both clients were connected to the same Disk. Each value is the median of 13 readings taken simultaneously for both clients at two-second intervals. Sampling with the window open began 30 seconds after YadClient launched. The official client had been running for about 4 days and 7 hours. Its figures include the main process and its child process `crashpad_handler.exe`. The total working set includes shared Windows pages.
+
+</details>
 
 ## Connect your folder
 
