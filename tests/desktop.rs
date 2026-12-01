@@ -212,6 +212,33 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         unsafe { SendDlgItemMessageW(window, 1016, BM_GETCHECK, 0, 0) },
         0
     );
+    let visible = |id| unsafe { IsWindowVisible(GetDlgItem(window, id)) != 0 };
+    let click = |id| unsafe { SendDlgItemMessageW(window, id, BM_CLICK, 0, 0) };
+    assert!(visible(1001) && visible(1002) && visible(1015));
+    assert!(!visible(1017) && !visible(1019));
+    click(1016);
+    wait(|| visible(1019), "drive options");
+    assert!(visible(1017));
+    assert!(!visible(1001) && !visible(1002) && !visible(1015));
+    assert_eq!(field(window, 1019), "Working folder…");
+    click(1019);
+    wait(|| visible(1001), "working folder editor");
+    assert_eq!(field(window, 1001), folder.to_string_lossy());
+    select_language(window, 1);
+    wait(
+        || field(window, 1019) == "Скрыть путь",
+        "translated folder options",
+    );
+    click(1019);
+    wait(|| !visible(1001), "collapsed folder editor");
+    click(1016);
+    wait(|| visible(1001) && !visible(1019), "folder mode");
+    assert_eq!(field(window, 1001), folder.to_string_lossy());
+    select_language(window, 2);
+    wait(
+        || title(window) == "YadClient — Yandex Disk",
+        "English title",
+    );
     let mut identifier: NOTIFYICONIDENTIFIER = unsafe { mem::zeroed() };
     identifier.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
     identifier.hWnd = window;

@@ -45,6 +45,7 @@ const FOLDER_LABEL: i32 = 1015;
 const AS_DRIVE: i32 = 1016;
 const LETTER: i32 = 1017;
 const AUTOSTART: i32 = 1018;
+const FOLDER_OPTIONS: i32 = 1019;
 const HIDE: i32 = 1020;
 const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
@@ -190,6 +191,7 @@ struct App {
     window: HWND,
     tray: tray::Tray,
     settings: Settings,
+    folder_expanded: bool,
     notices: Notifications,
     events: mpsc::Receiver<Event>,
     signed: bool,
@@ -241,6 +243,7 @@ impl App {
             window,
             tray: tray::Tray::new(window)?,
             settings,
+            folder_expanded: false,
             notices: Notifications {
                 window: window as usize,
                 sender,
@@ -301,7 +304,6 @@ impl App {
         }
         for (id, message) in [
             (LANGUAGE_LABEL, Text::LanguageLabel),
-            (FOLDER_LABEL, Text::Folder),
             (AS_DRIVE, Text::AsDrive),
             (AUTOSTART, Text::AtLogon),
             (BROWSE, Text::Browse),
@@ -333,17 +335,45 @@ impl App {
     fn layout(&self) {
         let window = self.window;
         let project_login = self.project_login();
-        let (offset, switch_x, switch_y) = if self.signed {
-            (39, 220, 42)
+        let as_drive = checked(window, AS_DRIVE);
+        let show_path = !as_drive || self.folder_expanded;
+        visible(window, LETTER, as_drive);
+        for id in [FOLDER_LABEL, FOLDER, BROWSE] {
+            visible(window, id, show_path);
+        }
+        label(
+            window,
+            FOLDER_LABEL,
+            self.language.text(if as_drive {
+                Text::WorkingFolder
+            } else {
+                Text::Folder
+            }),
+        );
+        label(
+            window,
+            FOLDER_OPTIONS,
+            self.language.text(if self.folder_expanded {
+                Text::HideFolderPath
+            } else {
+                Text::ShowFolderPath
+            }),
+        );
+        let account_y = if show_path { 59 } else { 25 };
+        position(window, LABEL, 12, account_y + 2, 205, 11);
+        position(window, INPUT, 12, account_y + 15, 214, 15);
+        position(window, REGISTER, 12, account_y + 36, 102, 16);
+        let (options_y, switch_x, switch_y) = if self.signed {
+            (account_y + 22, 220, account_y)
         } else if project_login {
-            (35, 155, 44)
+            (account_y + 24, 155, account_y + 1)
         } else {
-            (0, 119, 79)
+            (account_y + 57, 119, account_y + 36)
         };
         if project_login {
-            position(window, LOGIN, 12, 43, 134, 18);
+            position(window, LOGIN, 12, account_y, 134, 18);
         } else {
-            position(window, LOGIN, 231, 57, 83, 17);
+            position(window, LOGIN, 231, account_y + 14, 83, 17);
         }
         position(
             window,
@@ -353,19 +383,18 @@ impl App {
             if self.signed { 94 } else { 100 },
             16,
         );
-        position(window, AS_DRIVE, 12, 100 - offset, 101, 16);
-        position(window, LETTER, 116, 100 - offset, 35, 100);
-        position(window, AUTOSTART, 160, 100 - offset, 154, 16);
-        position(window, STATUS_LABEL, 12, 124 - offset, 302, 10);
-        position(window, STATUS, 12, 136 - offset, 302, 21);
-        position(window, TOGGLE, 12, 159 - offset, 95, 17);
-        position(window, OPEN, 112, 159 - offset, 94, 17);
-        position(window, EXIT, 256, 159 - offset, 58, 17);
+        position(window, AUTOSTART, 12, options_y, 170, 16);
+        position(window, FOLDER_OPTIONS, 203, options_y, 111, 17);
+        position(window, STATUS_LABEL, 12, options_y + 24, 302, 10);
+        position(window, STATUS, 12, options_y + 36, 302, 21);
+        position(window, TOGGLE, 12, options_y + 59, 95, 17);
+        position(window, OPEN, 112, options_y + 59, 94, 17);
+        position(window, EXIT, 256, options_y + 59, 58, 17);
         let mut size = RECT {
             left: 0,
             top: 0,
             right: 326,
-            bottom: 183 - offset,
+            bottom: options_y + 83,
         };
         unsafe {
             let mut outer: RECT = mem::zeroed();
@@ -435,6 +464,7 @@ impl App {
     fn refresh_controls(&self) {
         let window = self.window;
         let idle = self.cancel.is_none() && !self.signing && !self.quitting;
+        visible(window, FOLDER_OPTIONS, checked(window, AS_DRIVE) && idle);
         for id in [FOLDER, BROWSE, AS_DRIVE, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
         }
@@ -497,6 +527,11 @@ impl App {
         }
         let path = PathBuf::from(text(self.window, FOLDER));
         if !path.is_absolute() {
+            self.folder_expanded = checked(self.window, AS_DRIVE);
+            self.layout();
+            unsafe {
+                SetFocus(GetDlgItem(self.window, FOLDER));
+            }
             return Err(Text::FolderRequired.into());
         }
         let previous = self.settings.clone();
@@ -528,7 +563,8 @@ impl App {
         self.cancel = Some(cancel);
         self.connecting = true;
         self.set_status(Text::Connecting);
-        self.refresh_controls();
+        self.folder_expanded = false;
+        self.layout();
         Ok(())
     }
 
@@ -619,7 +655,24 @@ impl App {
             SHOW => tray::show(self.window),
             HIDE => tray::hide(self.window, self.tray.added, self.language),
             LANGUAGE => self.change_language()?,
-            AS_DRIVE => self.refresh_controls(),
+            AS_DRIVE => {
+                self.folder_expanded = false;
+                self.layout();
+            }
+            FOLDER_OPTIONS
+                if checked(self.window, AS_DRIVE)
+                    && self.cancel.is_none()
+                    && !self.signing
+                    && !self.quitting =>
+            {
+                self.folder_expanded = !self.folder_expanded;
+                self.layout();
+                if self.folder_expanded {
+                    unsafe {
+                        SetFocus(GetDlgItem(self.window, FOLDER));
+                    }
+                }
+            }
             AUTOSTART => {
                 if let Err(error) = runtime::gui_startup(checked(self.window, AUTOSTART)) {
                     check(self.window, AUTOSTART, runtime::gui_startup_enabled()?);

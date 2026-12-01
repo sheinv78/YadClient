@@ -39,7 +39,7 @@ Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Ch
 
 1. Download the English Windows x64 MSI (the filename ends in `-en-US.msi`). On the last screen, leave **Launch YadClient** selected and click **Finish**. The connection window opens and the tray icon appears near the clock. You can reopen the window from **Start**. Installation works without administrator rights. [Download the MSI](https://github.com/sheinv78/YadClient/releases/latest)
 2. Select **Sign in with Yandex**. Choose your account in the browser and allow YadClient to access your Disk. Sign-in completes automatically after you grant access. The client saves the token in Windows Credential Manager for your Windows account. [Yandex browser authorization](https://yandex.com/dev/id/doc/en/codes/code-url)
-3. Choose a working folder and select **Connect**. New profiles have **Mount as a drive** enabled. When `Y:` is available, the drive appears in **This PC** with the YadClient icon and your Yandex account login. Choose another letter or clear the checkbox to use the folder on its own. Both paths show the same files. File Explorer reports the free space on the local volume that holds the working folder.
+3. Choose a drive letter and select **Connect**. New profiles have **Mount as a drive** enabled. When `Y:` is available, the drive appears in **This PC** with the YadClient icon and your Yandex account login. Choose another letter or clear the checkbox to use the folder on its own. Both paths show the same files. File Explorer reports the free space on the local volume that holds the working folder.
 4. Enable **Start when I sign in to Windows** to start in the notification area and reconnect at sign-in. If you paused sync, resume it from the window or tray menu.
 
 To see sync status, open the working folder with the YadClient icon in the File Explorer navigation pane. In drive mode, **Show file sync status** in the tray menu also opens this folder. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync.
@@ -48,7 +48,7 @@ If YadClient is already running from a build folder, choose **Exit** from its tr
 
 After reinstalling, you can reconnect the same folder to the same account. YadClient uses the saved journal to recognize the folder, checks downloaded copies by their contents and restores online-only entries. If a file changed on both sides, the local version appears alongside the cloud version with “conflict” in its name.
 
-To change the working folder, select **Pause**, wait for sync to stop, choose an empty folder and resume sync. YadClient checks the old folder for pending changes before switching. Fully downloaded files remain there as ordinary local copies. Online files are available at the new location. If the check fails, the previous connection is preserved.
+To change the working folder, select **Pause**, wait for sync to stop and click **Working folder…** in drive mode. In folder mode the path is always visible. Choose an empty folder and resume sync. YadClient checks the old folder for pending changes before switching. Fully downloaded files remain there as ordinary local copies. Online files are available at the new location. If the check fails, the previous connection is preserved.
 
 Right-click a file and select **Always keep on this device** to download it for offline use. **Free up space** removes the local copy after the file has synced. Opening it again downloads it from Disk.
 
