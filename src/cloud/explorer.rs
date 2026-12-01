@@ -118,7 +118,7 @@ fn registered_value_matches(key: &str, name: &str, expected: &[u16]) -> bool {
     result == ERROR_SUCCESS && length == capacity && buffer.strip_suffix(&[0]) == Some(expected)
 }
 
-fn application_icon() -> Result<HSTRING> {
+pub(crate) fn application_icon() -> Result<HSTRING> {
     let executable = std::env::current_exe()?;
     let gui = executable.with_file_name("yadclient-gui.exe");
     let executable = if gui.is_file() { gui } else { executable };

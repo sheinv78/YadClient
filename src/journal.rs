@@ -33,6 +33,8 @@ struct State {
     account: String,
     files: BTreeMap<PathBuf, Record>,
     upload: Option<Upload>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    detached: BTreeMap<PathBuf, Record>,
 }
 
 pub struct Journal {
@@ -43,22 +45,32 @@ pub struct Journal {
 
 impl Journal {
     pub fn open(directory: PathBuf, account: &str) -> Result<Self> {
+        Self::load(directory, account, true)
+    }
+
+    fn load(directory: PathBuf, account: &str, create: bool) -> Result<Self> {
         fs::create_dir_all(&directory)?;
+        let mut changed = false;
         let state: State = match File::open(directory.join("catalog.json")) {
             Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
-                account: account.into(),
-                files: BTreeMap::new(),
-                upload: None,
-            },
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                changed = true;
+                State {
+                    account: account.into(),
+                    files: BTreeMap::new(),
+                    upload: None,
+                    detached: BTreeMap::new(),
+                }
+            }
             Err(error) => return Err(error.into()),
         };
         if state.account != account {
-            return Err("The synchronization journal belongs to another account".into());
+            return Err(crate::i18n::Text::FolderBelongsToOtherAccount.into());
         }
         if state
             .files
             .keys()
+            .chain(state.detached.keys())
             .chain(state.upload.iter().map(|u| &u.key))
             .any(|p| {
                 p.as_os_str().is_empty()
@@ -71,12 +83,42 @@ impl Journal {
         Ok(Self {
             directory,
             state,
-            changed: false,
+            changed,
         })
     }
 
     pub fn files(&self) -> &BTreeMap<PathBuf, Record> {
         &self.state.files
+    }
+
+    pub fn detached(&self) -> &BTreeMap<PathBuf, Record> {
+        &self.state.detached
+    }
+
+    pub fn base(&self, key: &Path) -> Option<&Record> {
+        self.state
+            .files
+            .get(key)
+            .or_else(|| self.state.detached.get(key))
+    }
+
+    pub fn recover(directory: PathBuf, account: &str) -> Result<()> {
+        let mut journal = Self::load(directory, account, false)?;
+        if journal.state.upload.is_some() {
+            return Err(crate::i18n::Text::FolderPending.into());
+        }
+        // Windows удаляет онлайн-файлы при снятии регистрации. Отсутствие такой
+        // записи на диске нельзя принимать за команду удалить файл из облака.
+        journal.state.detached.append(&mut journal.state.files);
+        journal.changed = true;
+        journal.save()
+    }
+
+    pub fn finish_recovery(&mut self) {
+        if !self.state.detached.is_empty() {
+            self.state.detached.clear();
+            self.changed = true;
+        }
     }
     pub fn files_mut(&mut self) -> &mut BTreeMap<PathBuf, Record> {
         self.changed = true;

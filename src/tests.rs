@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 fn disk_lists_pages_and_validates_bytes_and_versions() -> Result<()> {
     let server = Server::new();
     let disk = server.disk();
-    assert_eq!(disk.account_id()?, "12345");
+    let user = disk.user()?;
+    assert_eq!(user.uid, "12345");
+    assert_eq!(user.drive_label(), "drive.test");
     assert_eq!(disk.revision()?, Some(1));
     server.state.lock().unwrap().omit_revision = true;
     assert_eq!(disk.revision()?, None);
@@ -122,6 +124,43 @@ fn explorer_property(path: &Path, property: &str) -> Result<u32> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
+}
+
+fn check_explorer_drive(letter: char, label: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICONLOCATION, SHGetFileInfoW,
+    };
+    let path = wide(drive::Drive::path(letter));
+    let info = |flags| {
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        assert_ne!(
+            unsafe {
+                SHGetFileInfoW(
+                    path.as_ptr(),
+                    0,
+                    &mut info,
+                    size_of::<SHFILEINFOW>() as u32,
+                    flags,
+                )
+            },
+            0
+        );
+        let end = info
+            .szDisplayName
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap();
+        (
+            String::from_utf16(&info.szDisplayName[..end]).unwrap(),
+            info.iIcon,
+        )
+    };
+    assert_eq!(info(SHGFI_DISPLAYNAME).0, format!("{label} ({letter}:)"));
+    let (path, index) = info(SHGFI_ICONLOCATION);
+    assert_eq!(
+        format!("{path},{index}"),
+        cloud::application_icon().unwrap().to_string_lossy()
+    );
 }
 
 fn wait_for_explorer_state(path: &Path, expected: &[u32]) -> Result<()> {
@@ -513,6 +552,110 @@ fn windows_background_worker_detects_changes_and_uses_a_fresh_journal_after_deta
 }
 
 #[test]
+#[ignore = "reattaches a previously unregistered NTFS folder"]
+fn reinstall_recovers_local_copies_without_deleting_online_files() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let server = Server::new();
+    let root = TestRoot::new();
+    let storage = TestRoot::new();
+    for name in ["same", "local-edit", "remote-edit", "both", "lost-cache"] {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .insert(format!("disk:/{name}.txt"), Some(b"original".to_vec()));
+    }
+    let run = |mut current: Box<dyn FnMut()>| -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut failure = None;
+        runtime::serve_with(
+            &root.0,
+            false,
+            server.disk(),
+            &storage.0,
+            &stop,
+            None,
+            |progress| {
+                match progress {
+                    runtime::Progress::Current => current(),
+                    runtime::Progress::Retrying(error) => failure = Some(error),
+                    _ => return,
+                }
+                stop.store(true, Ordering::Relaxed);
+            },
+        )?;
+        failure.map_or(Ok(()), |error| Err(error.into()))
+    };
+    run(Box::new(|| {
+        for name in ["same", "local-edit", "remote-edit", "both", "lost-cache"] {
+            assert_eq!(
+                external_read(&root.0.join(format!("{name}.txt"))),
+                b"original"
+            );
+        }
+    }))?;
+    cloud::detach(&root.0)?;
+    assert!(!root.0.join("untouched.txt").exists());
+    fs::remove_file(root.0.join("lost-cache.txt"))?;
+    fs::write(root.0.join("local-edit.txt"), b"mine")?;
+    fs::write(root.0.join("both.txt"), b"my version")?;
+    fs::write(root.0.join("created-offline.txt"), b"new file")?;
+    {
+        let mut remote = server.state.lock().unwrap();
+        for name in ["remote-edit", "both"] {
+            remote.files.insert(
+                format!("disk:/{name}.txt"),
+                Some(b"another device".to_vec()),
+            );
+        }
+        remote.account = "different-account".into();
+    }
+    assert!(run(Box::new(|| {})).is_err());
+    assert!(cloud::binding(&root.0)?.is_none());
+    server.state.lock().unwrap().account = "12345".into();
+    run(Box::new(|| {
+        for (name, bytes) in [
+            ("same", &b"original"[..]),
+            ("local-edit", b"mine"),
+            ("remote-edit", b"another device"),
+            ("both", b"another device"),
+            ("lost-cache", b"original"),
+        ] {
+            assert_eq!(external_read(&root.0.join(format!("{name}.txt"))), bytes);
+        }
+    }))?;
+    let remote = server.state.lock().unwrap();
+    assert_eq!(
+        remote.files["disk:/created-offline.txt"].as_deref(),
+        Some(&b"new file"[..])
+    );
+    assert_eq!(
+        remote.files["disk:/local-edit.txt"].as_deref(),
+        Some(&b"mine"[..])
+    );
+    assert_eq!(
+        remote.files["disk:/untouched.txt"].as_deref(),
+        Some(&b"cloud only"[..])
+    );
+    assert_eq!(
+        remote
+            .files
+            .values()
+            .filter(|v| v.as_deref() == Some(&b"my version"[..]))
+            .count(),
+        1
+    );
+    assert!(
+        remote
+            .trash
+            .iter()
+            .all(|(path, _)| path == "disk:/local-edit.txt")
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
 fn windows_checks_remote_revision_and_recovers_when_it_is_missing() -> Result<()> {
     let server = Server::new();
@@ -606,6 +749,7 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
         mode: MountMode::Folder,
         letter,
         previous: None,
+        drive_label: None,
     };
     let mut desired = before.clone();
     desired.mode = MountMode::Drive;
@@ -629,6 +773,7 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
                 return;
             }
             assert!(drive::Drive::attached(letter));
+            check_explorer_drive(letter, "drive.test");
             assert_eq!(
                 cloud::location_id(&alias).unwrap(),
                 cloud::location_id(&first.0).unwrap()
@@ -666,6 +811,24 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
     };
     let old = read()?;
     assert_eq!(old.folder, first.0);
+    assert_eq!(old.drive_label.as_ref().unwrap().label, "drive.test");
+    // При повторном запуске имя и значок доступны ещё до первого ответа Яндекса.
+    let offline_stop = AtomicBool::new(false);
+    runtime::desktop_session(
+        &old,
+        old.clone(),
+        server.disk(),
+        &storage.0,
+        &offline_stop,
+        || {},
+        |state| {
+            if state == runtime::Progress::Connecting {
+                check_explorer_drive(letter, "drive.test");
+                offline_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    )?;
+    assert!(drive::available(letter));
     let attempt = |path: &Path, mode: MountMode, letter: char| -> Result<()> {
         let next = Settings {
             folder: path.to_owned(),
@@ -714,7 +877,10 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
     assert!(drive::available(letter));
     assert!(server.state.lock().unwrap().trash.is_empty());
     // После аварийного выхода следующий запуск снимает только ссылки этой установки.
-    std::mem::forget(drive::Drive::mount(letter, &second.0)?);
+    let disconnected = drive::Drive::mount(letter, &second.0, "test-recovery")?;
+    disconnected.set_label("updated-login")?;
+    check_explorer_drive(letter, "updated-login");
+    std::mem::forget(disconnected);
     drive::cleanup()?;
     assert!(drive::available(letter));
     let name = format!("{letter}:");
@@ -725,7 +891,7 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
             .status()?
             .success()
     );
-    let refused = drive::Drive::mount(letter, &first.0).is_err();
+    let refused = drive::Drive::mount(letter, &first.0, "test-occupied").is_err();
     let cleanup = drive::cleanup();
     let preserved = cloud::location_id(&alias);
     assert!(

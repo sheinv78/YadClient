@@ -239,7 +239,7 @@ fn save_for_console(token: &str, language: Language) -> Result<()> {
 
 pub fn save(token: &str) -> Result<()> {
     let disk = Disk::new(token)?;
-    disk.account_id()?;
+    disk.user()?;
     // Проверяем оба права до сохранения токена. Запрос ссылки не создаёт файл на Диске.
     disk.check_read_access()?;
     disk.check_write_access(&format!(

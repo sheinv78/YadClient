@@ -11,6 +11,7 @@ pub const FILE: &str = "disk:/Архив/Ёж & 100%+.bin";
 pub const LEAF: &str = "Ёж & 100%+.bin";
 
 pub struct State {
+    pub account: String,
     pub files: BTreeMap<String, Option<Vec<u8>>>,
     pub revision: u64,
     pub omit_revision: bool,
@@ -46,6 +47,7 @@ impl Server {
             ("disk:/untouched.txt".into(), Some(b"cloud only".to_vec())),
         ]);
         let state = Arc::new(Mutex::new(State {
+            account: "12345".into(),
             files,
             revision: 1,
             omit_revision: false,
@@ -185,7 +187,9 @@ fn respond(
                 json!({"revision": state.revision})
             }
         }
-        "/v1/disk" => json!({"user":{"uid":"12345"}}),
+        "/v1/disk" => {
+            json!({"user":{"uid":state.account,"login":"drive.test","display_name":"Drive Test"}})
+        }
         "/v1/disk/operations/transfer"
         | "/v1/disk/operations/move"
         | "/v1/disk/operations/delete" => {

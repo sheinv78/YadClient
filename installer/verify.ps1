@@ -5,6 +5,7 @@ $package = (Resolve-Path -LiteralPath $Msi).Path
 $name = [IO.Path]::GetFileName($package)
 if ($name -notmatch '^YadClient-(\d+\.\d+\.\d+)-x64\.msi$') { throw "Unexpected package: $name" }
 $version = $Matches[1]
+$englishPackage = Join-Path (Split-Path -Parent $package) "YadClient-$version-x64-en-US.msi"
 $root = Split-Path -Parent $PSScriptRoot
 $output = Split-Path -Parent $package
 $binaries = Join-Path $output 'x86_64-pc-windows-msvc/release'
@@ -84,11 +85,11 @@ $previous = Join-Path $scratch 'previous.msi'
 
 Push-Location $root
 try {
-    dotnet wix msi validate $package
-    if ($LASTEXITCODE -ne 0) { throw 'MSI validation failed.' }
-    dotnet wix build -arch x64 -d ProductVersion=0.0.1 -b "Binaries=$binaries" `
-        -pdbtype none -o $previous installer/Package.wxs
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build the upgrade test fixture.' }
+    foreach ($localized in $package, $englishPackage) {
+        dotnet wix msi validate $localized
+        if ($LASTEXITCODE -ne 0) { throw "MSI validation failed for $localized." }
+    }
+    & "$PSScriptRoot/package.ps1" -Version 0.0.1 -Culture en-US -Binaries $binaries -OutputFile $previous
 
     Invoke-Installer i $previous install
     Assert-Version '0.0.1'
@@ -96,6 +97,7 @@ try {
     Set-ItemProperty -LiteralPath $runKey -Name YadClient -Value $guiCommand
     Invoke-Installer i $package upgrade
     Assert-Version $version
+    if (Get-Process yadclient-gui -ErrorAction SilentlyContinue) { throw 'Quiet setup started the desktop client.' }
     if ((Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient) -cne $guiCommand) {
         throw 'Upgrade changed the startup command.'
     }
@@ -145,7 +147,11 @@ try {
     if ([IO.File]::ReadAllText($sentinel) -cne 'local data' -or [IO.File]::ReadAllText($settings) -cne $config) {
         throw 'Uninstall changed the sync folder or the user settings.'
     }
-    Invoke-Installer i $package reinstall
+    & "$PSScriptRoot/verify-ui.ps1" -Package $englishPackage -Log (Join-Path $scratch 'interactive-en.log') -Launch $false
+    Assert-Version $version
+    Invoke-Installer x $englishPackage removeEnglish
+    & "$PSScriptRoot/verify-ui.ps1" -Package $package -Log (Join-Path $scratch 'interactive-ru.log') -Launch $true
+    Assert-Version $version
     $portable = '"' + (Join-Path $scratch 'portable/yadclient-gui.exe') + '" --startup'
     Set-ItemProperty -LiteralPath $runKey -Name YadClient -Value $portable
     Invoke-Installer x $package removeWithPortableStartup

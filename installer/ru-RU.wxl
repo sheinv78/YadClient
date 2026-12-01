@@ -1,0 +1,7 @@
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="ru-RU" Codepage="1251">
+  <String Id="Language" Value="1049" />
+  <String Id="LaunchClient" Value="Запустить YadClient" />
+  <String Id="NextStep" Value="Откройте YadClient, чтобы войти в Яндекс, выбрать букву диска или папку и настроить автозапуск. Позже приложение можно открыть из меню «Пуск»." />
+  <String Id="NewerInstalled" Value="Уже установлена более новая версия YadClient." />
+  <String Id="WindowsVersion" Value="Для YadClient требуется Windows 10 версии 1709 или новее." />
+</WixLocalization>

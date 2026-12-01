@@ -1,5 +1,5 @@
 mod explorer;
-pub(crate) use explorer::{installed_registration, restore_presentation};
+pub(crate) use explorer::{application_icon, installed_registration, restore_presentation};
 
 use crate::disk::{Disk, Identity, Kind, Resource};
 use crate::{Result, i18n::Text, wide};
@@ -132,7 +132,11 @@ pub fn binding(path: &Path) -> Result<Option<Binding>> {
         .transpose()
 }
 
-fn register(path: &Path, account: &str) -> Result<Binding> {
+fn register(
+    path: &Path,
+    account: &str,
+    recover: impl FnOnce() -> Result<String>,
+) -> Result<Binding> {
     if let Some(identity) = root_identity(path)? {
         let existing = Binding::parse(&identity)?;
         if existing.account != account {
@@ -142,13 +146,14 @@ fn register(path: &Path, account: &str) -> Result<Binding> {
         explorer::register(path, &identity, true)?;
         return Ok(existing);
     }
-    if fs::read_dir(path)?.next().transpose()?.is_some() {
-        return Err(Text::EmptyFolderRequired.into());
-    }
-    // У повторно подключённого пустого каталога должна быть новая история синхронизации.
+    // У пустой папки новая история. Для непустой сначала проверяем журнал прежней регистрации.
     let binding = Binding {
         account: account.into(),
-        generation: crate::journal::unique_id()?,
+        generation: if fs::read_dir(path)?.next().transpose()?.is_some() {
+            recover()?
+        } else {
+            crate::journal::unique_id()?
+        },
     };
     let identity = [
         OWNER,
@@ -181,8 +186,23 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(test)]
     pub fn open(path: &Path, disk: Disk, account: &str) -> Result<Self> {
-        let binding = register(path, account)?;
+        Self::open_with_recovery(
+            path,
+            disk,
+            account,
+            || Err(Text::EmptyFolderRequired.into()),
+        )
+    }
+
+    pub fn open_with_recovery(
+        path: &Path,
+        disk: Disk,
+        account: &str,
+        recover: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
+        let binding = register(path, account, recover)?;
         let disk = Box::new(disk);
         let callbacks = [
             CF_CALLBACK_REGISTRATION {
@@ -470,7 +490,11 @@ pub fn stable_file(path: &Path, directory: bool) -> io::Result<File> {
 }
 
 pub fn acknowledge(file: &File, resource: &Resource) -> Result<()> {
-    let bytes = serde_json::to_vec(&resource.identity())?;
+    acknowledge_identity(file, &resource.identity())
+}
+
+pub fn acknowledge_identity(file: &File, identity: &Identity) -> Result<()> {
+    let bytes = serde_json::to_vec(identity)?;
     if bytes.len() > MAX_IDENTITY {
         return Err("Cloud identity is too long".into());
     }

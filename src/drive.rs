@@ -1,3 +1,5 @@
+mod appearance;
+
 use crate::{Result, i18n::Text, wide};
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -104,7 +106,7 @@ pub struct Drive {
 }
 
 impl Drive {
-    pub fn mount(letter: char, folder: &Path) -> Result<Self> {
+    pub fn mount(letter: char, folder: &Path, label: &str) -> Result<Self> {
         if !available(letter) {
             return Err(Text::DriveOccupied.into());
         }
@@ -127,8 +129,13 @@ impl Drive {
             device,
             target: path,
         };
+        appearance::install(letter, &mount.device, label)?;
         define(&format!("{letter}:"), &mount.link, 0)?;
         Ok(mount)
+    }
+
+    pub fn set_label(&self, label: &str) -> Result<()> {
+        appearance::set(self.letter, &self.device, label)
     }
 
     pub fn path(letter: char) -> PathBuf {
@@ -146,6 +153,9 @@ impl Drive {
 
 impl Drop for Drive {
     fn drop(&mut self) {
+        if let Err(error) = appearance::restore(self.letter, &self.device) {
+            eprintln!("Cannot restore drive appearance: {error}");
+        }
         let _ = remove(&format!("{}:", self.letter), &self.link, 0);
         let _ = remove(&self.device, &self.target, DDD_NO_BROADCAST_SYSTEM);
     }
@@ -156,6 +166,9 @@ pub fn cleanup() -> Result<()> {
     let owner = owner()?;
     for letter in 'D'..='Z' {
         let device = format!("{owner}-{letter}");
+        if let Err(error) = appearance::restore(letter, &device) {
+            eprintln!("Cannot restore drive appearance for {letter}: {error}");
+        }
         let Some(path) = target(&device)? else {
             continue;
         };

@@ -2,10 +2,10 @@ use crate::{
     Result, catalog, cloud,
     cloud::Connection,
     credentials,
-    disk::Disk,
+    disk::{Disk, User},
     drive::Drive,
     i18n::{Language, Text},
-    settings::{MountMode, PreviousRoot, Settings},
+    settings::{DriveLabel, MountMode, PreviousRoot, Settings},
     wide,
 };
 use std::ffi::OsString;
@@ -286,16 +286,23 @@ pub(crate) fn desktop_session(
         // После аварийного выхода старая буква могла уже перейти другому устройству.
         cloud::restore_presentation(&path)?;
     }
-    if existing.is_none() && fs::read_dir(&path)?.next().transpose()?.is_some() {
-        return Err(Text::EmptyFolderRequired.into());
-    }
     let mut drive = None;
     if requested.mode == MountMode::Drive {
         if !crate::drive::available(requested.letter) {
             return Err(Text::DriveOccupied.into());
         }
-        if existing.is_some() && current.is_none() {
-            drive = Some(Drive::mount(requested.letter, &path)?);
+        if let Some(binding) = &existing
+            && current.is_none()
+        {
+            let cached = requested
+                .drive_label
+                .as_ref()
+                .filter(|label| label.account == binding.account);
+            drive = Some(Drive::mount(
+                requested.letter,
+                &path,
+                cached.map_or("YadClient", |entry| &entry.label),
+            )?);
         }
     }
     let mut committed = false;
@@ -305,13 +312,20 @@ pub(crate) fn desktop_session(
         disk,
         storage,
         &stop,
-        |_| {
+        |user| {
             if let Some(old) = &current {
                 old.inspect(storage)?;
             }
-            if requested.mode == MountMode::Drive && drive.is_none() {
-                drive = Some(Drive::mount(requested.letter, &path)?);
+            let label = user.drive_label();
+            if let Some(drive) = &drive {
+                drive.set_label(label)?;
+            } else if requested.mode == MountMode::Drive {
+                drive = Some(Drive::mount(requested.letter, &path, label)?);
             }
+            requested.drive_label = Some(DriveLabel {
+                account: user.uid.clone(),
+                label: label.to_owned(),
+            });
             requested.resume = true;
             requested.previous = current.clone();
             requested.save_in(storage)?;
@@ -341,18 +355,61 @@ pub(crate) fn desktop_session(
     result
 }
 
+fn root_key(root: &Path) -> Result<String> {
+    let (id, volume) = cloud::location_id(root)?;
+    Ok(format!("{volume:08x}-{id:016x}"))
+}
+
 fn state_directory(
     root: &Path,
     storage: &Path,
     binding: &crate::cloud::Binding,
 ) -> Result<PathBuf> {
-    let (id, volume) = crate::cloud::location_id(root)?;
-    let mut name = format!("{volume:08x}-{id:016x}");
+    let mut name = root_key(root)?;
     if !binding.generation.is_empty() {
         name.push('-');
         name.push_str(&binding.generation);
     }
     Ok(storage.join("state").join(name))
+}
+
+fn recover_detached(root: &Path, storage: &Path, account: &str) -> Result<String> {
+    let prefix = root_key(root)?;
+    let directory = storage.join("state");
+    if !directory.try_exists()? {
+        return Err(Text::EmptyFolderRequired.into());
+    }
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let generation = match suffix.strip_prefix('-') {
+            Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => id,
+            None if suffix.is_empty() => "",
+            _ => continue,
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let catalog = entry.path().join("catalog.json");
+        if catalog.try_exists()? {
+            candidates.push((
+                catalog.metadata()?.modified()?,
+                entry.path(),
+                generation.to_owned(),
+            ));
+        }
+    }
+    candidates.sort_unstable();
+    let (time, directory, generation) = candidates.pop().ok_or(Text::EmptyFolderRequired)?;
+    if candidates.last().is_some_and(|other| other.0 == time) {
+        return Err("Cannot identify the last synchronization journal for this folder".into());
+    }
+    crate::journal::Journal::recover(directory, account)?;
+    Ok(generation)
 }
 
 pub fn status(path: &Path, language: Language) -> Result<()> {
@@ -423,7 +480,7 @@ fn serve_session(
     disk: Disk,
     storage: &Path,
     stop: &StopEvent<'_>,
-    ready: impl FnOnce(&cloud::Binding) -> Result<()>,
+    ready: impl FnOnce(&User) -> Result<()>,
     mut report: impl FnMut(Progress),
 ) -> Result<()> {
     unsafe {
@@ -434,8 +491,8 @@ fn serve_session(
             return Ok(());
         }
         report(Progress::Connecting);
-        match disk.account_id() {
-            Ok(id) => break id,
+        match disk.user() {
+            Ok(user) => break user,
             Err(error) if reconnect => {
                 eprintln!("Cannot connect to Disk API: {error}");
                 report(Progress::Retrying(error.to_string()));
@@ -452,14 +509,16 @@ fn serve_session(
     if stop.stopped() {
         return Ok(());
     }
-    let connection = Connection::open(path, disk, &account)?;
+    let connection = Connection::open_with_recovery(path, disk, &account.uid, || {
+        recover_detached(path, storage, &account.uid)
+    })?;
     let state_dir = state_directory(path, storage, &connection.binding)?;
-    let mut sync = catalog::Sync::open(path, state_dir, &account)?;
+    let mut sync = catalog::Sync::open(path, state_dir, &account.uid)?;
     let changes = Changes::new(path)?;
     if stop.stopped() {
         return Ok(());
     }
-    ready(&connection.binding)?;
+    ready(&account)?;
     println!("Cloud folder connected: {}", path.display());
     let mut verified_revision = None;
     let mut full_scan_due = Instant::now();

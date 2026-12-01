@@ -44,7 +44,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi
-          path: target/installer/YadClient-*-x64.msi
+          path: target/installer/YadClient-*-x64*.msi
           if-no-files-found: error
 
   publish:
@@ -66,9 +66,10 @@ jobs:
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Invalid release tag: $tag" }
           $version = $Matches[1]
           $msi = (Resolve-Path -LiteralPath "YadClient-$version-x64.msi" -ErrorAction Stop).Path
+          $english = (Resolve-Path -LiteralPath "YadClient-$version-x64-en-US.msi" -ErrorAction Stop).Path
           @(
-            'Скачайте MSI для Windows x64, установите его и откройте YadClient из меню «Пуск».'
+            "Русский мастер Windows x64 — [скачать MSI](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64.msi). На последнем экране можно запустить YadClient."
             ''
-            'Download the Windows x64 MSI, install it, and open YadClient from the Start menu.'
+            "English Windows x64 setup — [download the MSI](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/YadClient-$version-x64-en-US.msi). Select Finish to open YadClient."
           ) | Set-Content -LiteralPath release-notes.md -Encoding utf8
-          gh release create $tag $msi --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md
+          gh release create $tag $msi $english --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md

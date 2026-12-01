@@ -25,8 +25,21 @@ struct Account {
 }
 
 #[derive(Deserialize)]
-struct User {
-    uid: String,
+pub(crate) struct User {
+    pub uid: String,
+    login: Option<String>,
+    display_name: Option<String>,
+}
+
+impl User {
+    pub fn drive_label(&self) -> &str {
+        [self.login.as_deref(), self.display_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty() && !value.chars().any(char::is_control))
+            .unwrap_or("YadClient")
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,12 +167,13 @@ impl Disk {
         Ok(response.json().map_err(|e| e.without_url())?)
     }
 
-    pub fn account_id(&self) -> Result<String> {
-        let uid = self.get::<Account>("", &[("fields", "user.uid")])?.user.uid;
-        if uid.is_empty() {
+    pub fn user(&self) -> Result<User> {
+        let account: Account =
+            self.get("", &[("fields", "user.uid,user.login,user.display_name")])?;
+        if account.user.uid.is_empty() {
             return Err("Disk API returned an empty account identifier".into());
         }
-        Ok(uid)
+        Ok(account.user)
     }
 
     pub fn revision(&self) -> Result<Option<u64>> {

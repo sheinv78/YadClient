@@ -138,7 +138,7 @@ impl Sync {
         if key.as_os_str().is_empty() {
             return Ok(ROOT.into());
         }
-        if let Some(record) = self.journal.files().get(key) {
+        if let Some(record) = self.journal.base(key) {
             return Ok(record.identity.path.clone());
         }
         let name = key
@@ -171,8 +171,9 @@ impl Sync {
     fn remote_tree(&self, disk: &Disk, stopped: &impl Fn() -> bool) -> Result<RemoteTree> {
         let preferred: HashMap<_, _> = self
             .journal
-            .files()
+            .detached()
             .iter()
+            .chain(self.journal.files())
             .map(|(key, base)| (base.identity.path.as_str(), key))
             .collect();
         let mut result = BTreeMap::new();
@@ -235,14 +236,29 @@ impl Sync {
         self.remember(key, resource)
     }
 
-    fn save_file(&mut self, disk: &Disk, key: &Path, remote: Option<&Resource>) -> Result<()> {
+    fn save_file(&mut self, disk: &Disk, key: &Path, remote: Option<&Resource>) -> Result<bool> {
         let path = self.root.join(key);
         let mut file = cloud::stable_file(&path, false)?;
         let digest = journal::copy_digest(&mut file, io::sink())?;
         if let Some(remote) = remote.filter(|r| r.md5.as_deref() == Some(&digest)) {
             cloud::acknowledge(&file, remote)?;
             drop(file);
-            return self.remember(key, remote);
+            self.remember(key, remote)?;
+            return Ok(false);
+        }
+        if let Some(remote) = remote
+            && !self.journal.files().contains_key(key)
+            && let Some(base) = self.journal.detached().get(key)
+            && base.identity.path == remote.path
+            && base.md5.as_deref() == Some(&digest)
+        {
+            // Скачанная копия не менялась. Сначала подтверждаем проверенные байты,
+            // затем Windows проверяет состояние файла под эксклюзивной блокировкой.
+            cloud::acknowledge_identity(&file, &base.identity)?;
+            drop(file);
+            cloud::update(&path, &base.identity, remote)?;
+            self.remember(key, remote)?;
+            return Ok(false);
         }
         let target = self.destination(key)?;
         let parent = target.rsplit_once('/').ok_or("Invalid remote path")?.0;
@@ -252,7 +268,7 @@ impl Sync {
             stage: join_remote(parent, &conflict_name(key, Language::preferred())?),
             digest,
             file_id: cloud::file_info(&file)?.0,
-            base: self.journal.files().get(key).and_then(|r| r.md5.clone()),
+            base: self.journal.base(key).and_then(|r| r.md5.clone()),
         };
         file.rewind()?;
         let mut payload = File::create(self.journal.payload())?;
@@ -310,9 +326,9 @@ impl Sync {
         Ok(saved)
     }
 
-    fn finish_upload(&mut self, disk: &Disk) -> Result<()> {
+    fn finish_upload(&mut self, disk: &Disk) -> Result<bool> {
         let Some(op) = self.journal.upload() else {
-            return Ok(());
+            return Ok(false);
         };
         let saved = self.publish(disk, &op)?;
         let conflict = saved.path != op.target;
@@ -361,7 +377,7 @@ impl Sync {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => eprintln!("Cannot remove acknowledged upload cache: {error}"),
         }
-        Ok(())
+        Ok(conflict)
     }
 
     fn ensure_parents(&self, disk: &Disk, key: &Path) -> Result<()> {
@@ -591,8 +607,7 @@ impl Sync {
             self.remember(key, &resource)?;
             return Ok(false);
         }
-        self.save_file(disk, key, remote)?;
-        Ok(false)
+        self.save_file(disk, key, remote)
     }
 
     #[cfg(test)]
@@ -631,6 +646,9 @@ impl Sync {
                     failure = Some(error);
                 }
             }
+        }
+        if failure.is_none() && !stopped() && local.links.is_empty() {
+            self.journal.finish_recovery();
         }
         self.journal.save()?;
         failure.map_or(Ok(false), Err)

@@ -19,12 +19,14 @@ try {
 
     dotnet tool restore
     if ($LASTEXITCODE -ne 0) { throw 'Could not restore WiX.' }
+    dotnet wix extension add -g WixToolset.UI.wixext/5.0.2
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restore the WiX dialog library.' }
     $binaries = Join-Path $output "$triple/release"
     $msi = Join-Path $output "YadClient-$version-x64.msi"
-    dotnet wix build -arch x64 -d "ProductVersion=$version" -b "Binaries=$binaries" `
-        -intermediateFolder (Join-Path $output 'wix') -pdbtype none -o $msi installer/Package.wxs
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build the MSI.' }
-    Write-Output $msi
+    & "$PSScriptRoot/package.ps1" -Version $version -Culture ru-RU -Binaries $binaries -OutputFile $msi
+    $english = Join-Path $output "YadClient-$version-x64-en-US.msi"
+    & "$PSScriptRoot/package.ps1" -Version $version -Culture en-US -Binaries $binaries -OutputFile $english
+    Write-Output $msi, $english
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location

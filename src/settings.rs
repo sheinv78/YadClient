@@ -26,6 +26,12 @@ pub struct PreviousRoot {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct DriveLabel {
+    pub account: String,
+    pub label: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub folder: PathBuf,
     pub resume: bool,
@@ -37,6 +43,8 @@ pub struct Settings {
     pub letter: char,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<PreviousRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_label: Option<DriveLabel>,
 }
 
 impl Settings {
@@ -61,6 +69,7 @@ impl Settings {
                 mode: MountMode::Drive,
                 letter: crate::drive::preferred(),
                 previous: None,
+                drive_label: None,
             }),
             Err(error) => Err(error.into()),
         }
