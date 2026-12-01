@@ -1,0 +1,124 @@
+param([Parameter(Mandatory)][string]$Msi)
+
+$ErrorActionPreference = 'Stop'
+$package = (Resolve-Path -LiteralPath $Msi).Path
+$name = [IO.Path]::GetFileName($package)
+if ($name -notmatch '^YadClient-(\d+\.\d+\.\d+)-x64\.msi$') { throw "Unexpected package: $name" }
+$version = $Matches[1]
+$root = Split-Path -Parent $PSScriptRoot
+$output = Split-Path -Parent $package
+$binaries = Join-Path $output 'x86_64-pc-windows-msvc/release'
+$scratch = Join-Path $output ('smoke/' + [guid]::NewGuid().ToString('N'))
+$local = [Environment]::GetFolderPath('LocalApplicationData')
+$data = Join-Path $local 'YadClient'
+$installed = Join-Path $local 'Programs/YadClient'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'YadClient.lnk'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+
+function Get-Registration {
+    Get-ItemProperty -Path "$uninstallKey\*" -ErrorAction SilentlyContinue |
+        Where-Object DisplayName -eq 'YadClient'
+}
+
+function Assert-Version([string]$Expected) {
+    $entries = @(Get-Registration)
+    if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $Expected) {
+        throw "Expected one installed copy of YadClient $Expected."
+    }
+}
+
+function Invoke-Installer([string]$Action, [string]$Source, [string]$Step, [int[]]$Expected = @(0)) {
+    $log = Join-Path $scratch "$Step.log"
+    $arguments = "/$Action `"$Source`" /qn /norestart /l*v `"$log`""
+    $run = Start-Process msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+    if ($run.ExitCode -notin $Expected) {
+        Get-Content -LiteralPath $log | Select-String 'Return value 3' -Context 8,1 | Out-Host
+        throw "$Step failed with exit code $($run.ExitCode). Log: $log"
+    }
+    Write-Host "$Step completed with exit code $($run.ExitCode)."
+}
+
+function Assert-SameFile([string]$Source, [string]$Copy) {
+    if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Copy).Hash) {
+        throw "Installed file differs from its source: $Copy"
+    }
+}
+
+# Проверка создаёт профиль с настройками и проходит настоящий цикл установки Windows Installer.
+if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $installed) -or
+    (Test-Path -LiteralPath $shortcut) -or @(Get-Registration).Count) {
+    throw 'Run this test in a clean Windows profile without YadClient.'
+}
+$null = New-Item -ItemType Directory -Path $scratch -Force
+$folder = (New-Item -ItemType Directory -Path (Join-Path $scratch 'My Disk')).FullName
+$null = New-Item -ItemType Directory -Path $data
+$settings = Join-Path $data 'desktop.json'
+$sentinel = Join-Path $folder 'local-file.txt'
+$config = @{folder=$folder; resume=$false} | ConvertTo-Json
+[IO.File]::WriteAllText($settings, $config)
+[IO.File]::WriteAllText($sentinel, 'local data')
+$previous = Join-Path $scratch 'previous.msi'
+
+Push-Location $root
+try {
+    dotnet wix msi validate $package
+    if ($LASTEXITCODE -ne 0) { throw 'MSI validation failed.' }
+    dotnet wix build -arch x64 -d ProductVersion=0.0.0 -b "Binaries=$binaries" `
+        -pdbtype none -o $previous installer/Package.wxs
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the upgrade test fixture.' }
+
+    Invoke-Installer i $previous install
+    Assert-Version '0.0.0'
+    Invoke-Installer i $package upgrade
+    Assert-Version $version
+    Invoke-Installer i $previous downgrade @(1603, 1638)
+    Assert-Version $version
+
+    $cli = Join-Path $installed 'yadclient.exe'
+    $gui = Join-Path $installed 'yadclient-gui.exe'
+    Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
+    Assert-SameFile (Join-Path $binaries 'yadclient-gui.exe') $gui
+    Assert-SameFile (Join-Path $root 'LICENSE') (Join-Path $installed 'LICENSE.txt')
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    if (!(Test-Path -LiteralPath $shortcut) -or $link.TargetPath -ne $gui) { throw 'Invalid Start menu shortcut.' }
+    $help = & $cli --help
+    if ($LASTEXITCODE -ne 0 -or !($help -match 'yadclient status')) { throw 'Installed CLI did not start.' }
+
+    $start = [Diagnostics.ProcessStartInfo]::new($link.TargetPath)
+    $start.UseShellExecute = $false
+    $start.EnvironmentVariables['YADISK_TOKEN'] = ' '
+    $app = [Diagnostics.Process]::Start($start)
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle -like 'YadClient*') { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($app.HasExited -or $app.MainWindowTitle -notlike 'YadClient*' -or !$app.WaitForInputIdle(5000)) {
+            throw 'The installed desktop client did not open its window.'
+        }
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+        $app.Dispose()
+    }
+
+    Remove-Item -LiteralPath $cli
+    Invoke-Installer fa $package repair
+    Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
+    Invoke-Installer x $package uninstall
+    if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $shortcut) -or
+        (Test-Path -LiteralPath 'HKCU:\Software\YadClient\Installer') -or @(Get-Registration).Count) {
+        throw 'Package files or registration remain after uninstall.'
+    }
+    if ([IO.File]::ReadAllText($sentinel) -cne 'local data' -or [IO.File]::ReadAllText($settings) -cne $config) {
+        throw 'Uninstall changed the sync folder or the user settings.'
+    }
+} finally {
+    Pop-Location
+    foreach ($entry in @(Get-Registration)) { Invoke-Installer x $entry.PSChildName cleanup }
+    if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings }
+    if ((Test-Path -LiteralPath $data) -and !(Get-ChildItem -LiteralPath $data -Force)) {
+        [IO.Directory]::Delete($data)
+    }
+}

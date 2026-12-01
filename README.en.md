@@ -10,7 +10,7 @@ I wanted to choose my Yandex Disk folder, edit files directly in File Explorer a
 
 ### Benchmarks
 
-The desktop and command-line executables in the `release` build have a combined size of **4.84 MiB**. All measurements were taken on one Windows 11 x64 PC (build 26300.10075).
+The desktop and command-line executables in the MSI take up about **5 MiB** on disk together. Timing and memory were measured with `cargo build --release --locked` on one Windows 11 x64 PC (build 26300.10075).
 
 | Operation | Median | Samples after warm-up |
 |---|---:|---:|
@@ -37,11 +37,13 @@ Both clients were connected to the same Disk. Each value is the median of 13 rea
 
 Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Choose an empty folder or enter a new path. If you also use the official Yandex Disk client, choose a separate folder for YadClient.
 
-1. Build the client using the commands below and run `target\release\yadclient-gui.exe`. Its window opens and a tray icon appears near the clock. Windows may put the icon under **Show hidden icons**.
+1. Download and open the Windows x64 MSI, then open **YadClient** from the **Start** menu. The installer works for the current user without administrator rights. A tray icon appears near the clock. [Download the MSI](https://github.com/sheinv78/YadClient/releases/latest)
 2. Select **Sign in with Yandex**. Choose your account in the browser and allow YadClient to access your Disk. Sign-in completes automatically after you grant access. The client saves the token in Windows Credential Manager for your Windows account. [Yandex browser authorization](https://yandex.com/dev/id/doc/en/codes/code-url)
 3. Choose a folder and select **Connect**. A new profile suggests **My Disk** or **Мой Диск** under your Windows user folder, depending on your Windows display language. Select **Open folder** to browse it.
 
 File Explorer shows the selected folder under its own name with the YadClient icon in the navigation pane. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync. If the folder was already connected, it appears in the navigation pane the next time sync starts.
+
+If YadClient is already running from a build folder, choose **Exit** from its tray menu and open the installed copy from **Start**. It picks up your saved settings and account. You can uninstall it from **Installed apps** in Windows. Your Disk folder and settings are preserved.
 
 Right-click a file and select **Always keep on this device** to download it for offline use. **Free up space** removes the local copy after the file has synced. Opening it again downloads it from Disk.
 
@@ -54,7 +56,7 @@ Closing the window keeps the client running in the system tray. Click the icon t
 ## Use PowerShell
 
 ```powershell
-$client = (Resolve-Path .\target\release\yadclient.exe).Path
+$client = Join-Path $env:LOCALAPPDATA 'Programs\YadClient\yadclient.exe'
 & $client login
 $folder = Join-Path $env:USERPROFILE 'My Disk'
 & $client run $folder
@@ -106,6 +108,8 @@ cargo build --release --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked -- --include-ignored
 ```
+
+Building the MSI also requires the .NET SDK 9 or later. Run `.\installer\build.ps1` from the repository root. The script restores WiX 5.0.2 and writes the x64 package to `target\installer`.
 
 The Windows integration tests register temporary NTFS folders under `target\cf-tests` and use a local test server for the Disk API. They exercise on-demand reads, local change notifications, remote revisions, fallback scanning and transfers in both directions. The desktop test opens a window and registers a tray icon under an isolated profile.
 
