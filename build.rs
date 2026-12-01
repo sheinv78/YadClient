@@ -4,6 +4,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/gui/window.rc");
     println!("cargo:rerun-if-changed=src/gui/window.manifest");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=YADCLIENT_CLIENT_ID");
+    if env::var_os("YADCLIENT_CLIENT_ID").is_none() {
+        println!("cargo:rustc-env=YADCLIENT_CLIENT_ID=bee59786a7fc49ea9e234c195ea96fc1");
+    }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("window.res");
     let sdk = env::var_os("WindowsSdkDir").map(PathBuf::from).or_else(|| {
         env::var_os("ProgramFiles(x86)").map(|path| PathBuf::from(path).join("Windows Kits/10"))

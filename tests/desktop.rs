@@ -140,8 +140,12 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     let bundled = option_env!("YADCLIENT_CLIENT_ID").is_some_and(|id| !id.trim().is_empty());
     if bundled {
         assert_eq!(field(window, 1005), "Войти через Яндекс");
+        for id in [1003, 1004, 1006] {
+            assert_eq!(unsafe { IsWindowVisible(GetDlgItem(window, id)) }, 0);
+        }
     } else {
         assert_eq!(field(window, 1003), "ClientID приложения Яндекса");
+        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(window, 1004)) }, 0);
     }
     assert!(!folder.exists());
     unsafe {
