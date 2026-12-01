@@ -20,19 +20,21 @@ Reading a JPEG, TIFF or HEIF header fetches up to 64 KiB. Other formats use an i
 
 ### Tray memory usage
 
-| Metric | YadClient 0.3.2 | Yandex Disk 4.30.3.5933 |
+| Metric | YadClient 0.3.5 | Yandex Disk 4.30.3.5933 |
 |---|---:|---:|
-| Private working set | 4.4 MiB | 16.0 MiB |
-| Private committed memory (Private Bytes) | 5.6 MiB | 83.0 MiB |
-| Total working set including shared Windows pages | 70.1 MiB | 73.7–73.8 MiB |
+| Private working set | 10.1 MiB | 16.0 MiB |
+| Private committed memory (Private Bytes) | 12.4 MiB | 83.0 MiB |
+| Total working set including shared Windows pages | 86.6 MiB | 73.7–73.8 MiB |
 
-Measurements were taken on the same Windows 11 PC in separate runs. YadClient figures are medians of 13 samples with the drive connected after a file upload. Yandex Disk figures include its crashpad_handler child. Other applications can share the same resident Windows pages.
+YadClient figures are medians of 13 samples taken one second apart while the app was in the tray with the drive mounted and an empty upload queue. Yandex Disk was measured earlier on the same Windows 11 PC, including its `crashpad_handler` process. Other applications can share the same resident Windows pages. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
 
 ## File transfers
 
 When you browse an MP3 folder, Explorer shows file names and sizes first. Duration and tags become available once the entire track is in the read cache. You can open or copy any track immediately.
 
-On the same PC, reading a 512 KiB file through the mounted drive took 1.67 s on the first open after upload and 7–10 ms on repeat opens. An 8 MiB file took 8.17 s and 19 ms respectively. The measurement includes opening the file, reading all bytes and checking its contents. First-read times depend on the connection to Yandex.
+With YadClient 0.3.5, reading a file of about 512 KiB took 0.98 s on the first open after mounting and 5.4 ms on a repeat open. A file of about 8 MiB took 4.35 s and 19.6 ms. Results are medians of three trials and include opening the file, reading all bytes and computing SHA-256. First-read times depend on the connection to Yandex.
+
+Listing a folder containing 81 files took 1.71 s with an empty directory cache and 0.6–0.8 ms across two remounts with the saved cache.
 
 Closing a file queues its contents for upload. YadClient verifies the checksum before retiring the local copy. Failed transfers are retried. Pending files survive a restart and are stored by account under `%LOCALAPPDATA%\YadClient\uploads`. If another device changes the cloud version, the client saves its edits as a separate copy. Opening a cloud-only file requires an internet connection to Yandex. Deleting a cloud file moves it to the Yandex Disk Trash.
 
