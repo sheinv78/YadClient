@@ -18,8 +18,13 @@ impl Drop for TestProcess {
     }
 }
 
-fn launch(profile: &Path) -> io::Result<TestProcess> {
-    Command::new(env!("CARGO_BIN_EXE_yadclient-gui"))
+fn launch(profile: &Path, project_id: Option<&str>) -> io::Result<TestProcess> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yadclient-gui"));
+    command.env_remove("YADCLIENT_CLIENT_ID");
+    if let Some(id) = project_id {
+        command.env("YADCLIENT_CLIENT_ID", id);
+    }
+    command
         .env("USERPROFILE", profile)
         .env("LOCALAPPDATA", profile)
         // Пустая переменная исключает чтение токена из Диспетчера учётных данных.
@@ -112,7 +117,7 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
             "folder": folder, "resume": false
         }))?,
     )?;
-    let mut first = launch(&profile)?;
+    let mut first = launch(&profile, None)?;
     let pid = first.0.id();
     let mut window = ptr::null_mut();
     wait(
@@ -132,7 +137,12 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         || title(window) == "YadClient — Яндекс Диск",
         "Russian title",
     );
-    assert_eq!(field(window, 1003), "ClientID приложения Яндекса");
+    let bundled = option_env!("YADCLIENT_CLIENT_ID").is_some_and(|id| !id.trim().is_empty());
+    if bundled {
+        assert_eq!(field(window, 1005), "Войти через Яндекс");
+    } else {
+        assert_eq!(field(window, 1003), "ClientID приложения Яндекса");
+    }
     assert!(!folder.exists());
     unsafe {
         SendDlgItemMessageW(window, 1004, WM_SETTEXT, 0, w!("sample-client-id") as isize);
@@ -191,7 +201,7 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         PostMessageW(window, WM_CLOSE, 0, 0);
     }
     wait(|| unsafe { IsWindowVisible(window) } == 0, "close to tray");
-    let mut second = launch(&profile)?;
+    let mut second = launch(&profile, None)?;
     wait(
         || second.0.try_wait().unwrap().is_some_and(|s| s.success()),
         "second instance returned",
@@ -258,7 +268,7 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     );
     assert!(find_window(pid).is_null());
     assert!(unsafe { Shell_NotifyIconGetRect(&identifier, &mut area) } < 0);
-    let mut restarted = launch(&profile)?;
+    let mut restarted = launch(&profile, Some("fixtureclient"))?;
     let mut restored = ptr::null_mut();
     wait(
         || {
@@ -269,6 +279,25 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     );
     assert_eq!(title(restored), "YadClient — Yandex Disk");
     assert_eq!(field(restored, 1001), folder.to_string_lossy());
+    assert_eq!(field(restored, 1005), "Sign in with Yandex");
+    for id in [1003, 1004, 1006] {
+        assert_eq!(unsafe { IsWindowVisible(GetDlgItem(restored, id)) }, 0);
+    }
+    unsafe {
+        SendDlgItemMessageW(restored, 1007, BM_CLICK, 0, 0);
+    }
+    wait(
+        || field(restored, 1003) == "Yandex Disk OAuth token",
+        "optional token entry",
+    );
+    assert_ne!(unsafe { IsWindowVisible(GetDlgItem(restored, 1004)) }, 0);
+    unsafe {
+        SendDlgItemMessageW(restored, 1007, BM_CLICK, 0, 0);
+    }
+    wait(
+        || field(restored, 1005) == "Sign in with Yandex",
+        "shared sign-in restored",
+    );
     assert_eq!(
         unsafe { SendDlgItemMessageW(restored, 1014, CB_GETCURSEL, 0, 0) },
         2

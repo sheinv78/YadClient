@@ -1,3 +1,6 @@
+mod callback;
+pub use callback::BrowserLogin;
+
 use crate::{
     Result,
     disk::Disk,
@@ -18,6 +21,29 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::core::w;
 
 const TARGET: *const u16 = w!("YadClient/YandexDisk");
+const SCREEN_REDIRECT: &str = "https://oauth.yandex.ru/verification_code";
+
+pub fn project_client_id() -> Option<String> {
+    let runtime_id = std::env::var("YADCLIENT_CLIENT_ID").ok();
+    configured_value(runtime_id.as_deref(), option_env!("YADCLIENT_CLIENT_ID")).map(str::to_owned)
+}
+
+fn configured_value<'a>(runtime: Option<&'a str>, bundled: Option<&'a str>) -> Option<&'a str> {
+    [runtime, bundled]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+pub fn uses_browser_callback() -> Result<bool> {
+    let runtime = std::env::var("YADCLIENT_REDIRECT_URI").ok();
+    match configured_value(runtime.as_deref(), option_env!("YADCLIENT_REDIRECT_URI")) {
+        None | Some(callback::REDIRECT_URI) => Ok(true),
+        Some(SCREEN_REDIRECT) => Ok(false),
+        _ => Err(Text::UnsupportedRedirect.into()),
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -28,6 +54,34 @@ fn pkce_matches_rfc_7636_example() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn shared_client_id_is_selected_for_the_build_or_local_run() {
+    assert_eq!(configured_value(None, Some("bundled")), Some("bundled"));
+    assert_eq!(
+        configured_value(Some("  "), Some("bundled")),
+        Some("bundled")
+    );
+    assert_eq!(
+        configured_value(Some(" local "), Some("bundled")),
+        Some("local")
+    );
+    assert_eq!(configured_value(None, None), None);
+}
+
+#[cfg(test)]
+#[test]
+fn each_sign_in_uses_the_project_id_and_its_own_pkce_challenge() {
+    let first = authorization("fixtureclient").unwrap();
+    let second = authorization("fixtureclient").unwrap();
+    let query: std::collections::HashMap<_, _> = first.url.query_pairs().collect();
+    assert_eq!(query["client_id"], "fixtureclient");
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["code_challenge"], challenge(&first.verifier).unwrap());
+    assert_ne!(first.verifier, second.verifier);
+    assert!(!query.contains_key("client_secret"));
+}
 struct ConsoleMode(HANDLE, u32);
 impl Drop for ConsoleMode {
     fn drop(&mut self) {
@@ -82,10 +136,15 @@ fn challenge(verifier: &str) -> Result<String> {
 pub struct Authorization {
     pub url: Url,
     client_id: String,
+    redirect_uri: String,
     verifier: String,
 }
 
 pub fn authorization(id: &str) -> Result<Authorization> {
+    authorization_with_redirect(id, SCREEN_REDIRECT)
+}
+
+fn authorization_with_redirect(id: &str, redirect: &str) -> Result<Authorization> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(Text::InvalidClientId.into());
     }
@@ -94,7 +153,7 @@ pub fn authorization(id: &str) -> Result<Authorization> {
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", id),
-        ("redirect_uri", "https://oauth.yandex.ru/verification_code"),
+        ("redirect_uri", redirect),
         (
             "scope",
             "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info",
@@ -105,6 +164,7 @@ pub fn authorization(id: &str) -> Result<Authorization> {
     Ok(Authorization {
         url,
         client_id: id.into(),
+        redirect_uri: redirect.into(),
         verifier,
     })
 }
@@ -126,6 +186,7 @@ pub fn exchange(request: &Authorization, code: &str) -> Result<String> {
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", request.client_id.as_str()),
+            ("redirect_uri", request.redirect_uri.as_str()),
             ("code", code),
             ("code_verifier", request.verifier.as_str()),
         ])
@@ -134,26 +195,44 @@ pub fn exchange(request: &Authorization, code: &str) -> Result<String> {
     Ok(response.json::<Token>()?.access_token)
 }
 
+fn open_in_browser(request: &Authorization, language: Language, message: Text) {
+    println!("{}\n{}", language.text(message), request.url);
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            w!("open"),
+            wide(request.url.as_str()).as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+        );
+    }
+}
+
+pub fn login_with_project(client_id: &str, language: Language) -> Result<()> {
+    if !uses_browser_callback()? {
+        return login(Some(client_id), language);
+    }
+    let login = BrowserLogin::new(client_id)?;
+    open_in_browser(&login.request, language, Text::ApproveInBrowser);
+    let (request, code) = login.receive(&std::sync::atomic::AtomicBool::new(false), language)?;
+    save_for_console(&exchange(&request, &code)?, language)
+}
+
 pub fn login(client_id: Option<&str>, language: Language) -> Result<()> {
     let token = match client_id {
         Some(id) => {
             let request = authorization(id)?;
-            println!("{}\n{}", language.text(Text::Authorize), request.url);
-            unsafe {
-                ShellExecuteW(
-                    ptr::null_mut(),
-                    w!("open"),
-                    wide(request.url.as_str()).as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    1,
-                );
-            }
+            open_in_browser(&request, language, Text::Authorize);
             exchange(&request, &input(language.text(Text::ConfirmationCode))?)?
         }
         None => input(language.text(Text::HiddenToken))?,
     };
-    save(&token)?;
+    save_for_console(&token, language)
+}
+
+fn save_for_console(token: &str, language: Language) -> Result<()> {
+    save(token)?;
     println!("{}", language.text(Text::TokenSaved));
     Ok(())
 }

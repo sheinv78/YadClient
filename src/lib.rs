@@ -13,6 +13,7 @@ mod tests;
 
 use i18n::{Language, Text};
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -33,8 +34,9 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 const HELP_RU: &str = "YadClient — Яндекс Диск отдельной папкой в Windows
 
   yadclient gui                 Открыть окно клиента и значок в трее
-  yadclient login <ClientID>    Войти через Яндекс в браузере
-  yadclient login               Ввести готовый OAuth-токен
+  yadclient login               Войти через Яндекс с приложением из сборки
+  yadclient login --token       Ввести готовый OAuth-токен
+  yadclient login <ClientID>    Войти со своим OAuth-приложением
   yadclient run <папка>         Подключить папку до нажатия Ctrl+C
   yadclient background <папка>  Запустить клиент в фоне
   yadclient stop <папка>        Остановить клиент для этой папки
@@ -49,8 +51,9 @@ const HELP_RU: &str = "YadClient — Яндекс Диск отдельной п
 const HELP_EN: &str = "YadClient — Yandex Disk as a separate Windows folder
 
   yadclient gui                  Open the desktop window and tray icon
-  yadclient login <ClientID>     Sign in to Yandex in your browser
-  yadclient login                Enter an existing OAuth token
+  yadclient login                Sign in to Yandex with the bundled application
+  yadclient login --token        Enter an existing OAuth token
+  yadclient login <ClientID>     Sign in with your own OAuth application
   yadclient run <folder>         Connect the folder until you press Ctrl+C
   yadclient background <folder>  Run the client in the background
   yadclient stop <folder>        Stop syncing this folder
@@ -95,7 +98,23 @@ fn command_line(language: Language) -> Result<()> {
             );
             Ok(())
         }
-        ("login", 1 | 2) => credentials::login(args.get(1).and_then(|v| v.to_str()), language),
+        ("login", 1) => {
+            // Сохраняем поддержку передачи готового токена через стандартный ввод.
+            let client_id = if std::io::stdin().is_terminal() {
+                credentials::project_client_id()
+            } else {
+                None
+            };
+            match client_id {
+                Some(id) => credentials::login_with_project(&id, language),
+                None => credentials::login(None, language),
+            }
+        }
+        ("login", 2) if args[1] == "--token" => credentials::login(None, language),
+        ("login", 2) => credentials::login(
+            Some(args[1].to_str().ok_or(Text::InvalidClientId)?),
+            language,
+        ),
         ("logout", 1) => credentials::logout(),
         ("run" | "serve", 2) => runtime::run(path()?, command == "serve"),
         ("background", 2) => runtime::background(path()?),

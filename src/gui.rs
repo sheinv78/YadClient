@@ -61,6 +61,7 @@ enum LoginMode {
     Token,
 }
 enum Event {
+    BrowserCode(Result<(credentials::Authorization, String)>),
     Signed(Result<()>),
     Progress(runtime::Progress),
     Finished(Result<()>),
@@ -181,8 +182,10 @@ struct App {
     notices: Notifications,
     events: mpsc::Receiver<Event>,
     signed: bool,
+    project_client_id: Option<String>,
     mode: LoginMode,
     signing: bool,
+    browser_cancel: Option<Arc<AtomicBool>>,
     bound: bool,
     cancel: Option<Arc<AtomicBool>>,
     quitting: bool,
@@ -212,8 +215,10 @@ impl App {
             },
             events,
             signed,
+            project_client_id: credentials::project_client_id(),
             mode: LoginMode::Client,
             signing: false,
+            browser_cancel: None,
             bound,
             cancel: None,
             quitting: false,
@@ -292,11 +297,19 @@ impl App {
 
     fn layout(&self) {
         let window = self.window;
+        let project_login = self.project_login();
         let (offset, switch_x, switch_y) = if self.signed {
             (39, 220, 42)
+        } else if project_login {
+            (35, 155, 44)
         } else {
             (0, 119, 79)
         };
+        if project_login {
+            position(window, LOGIN, 12, 43, 134, 18);
+        } else {
+            position(window, LOGIN, 231, 57, 83, 17);
+        }
         position(
             window,
             SWITCH,
@@ -334,6 +347,15 @@ impl App {
         }
         let (prompt, button, switch) = match (&self.mode, self.signed) {
             (_, true) => (Text::ConnectedAccount, Text::SignIn, Text::SignInAgain),
+            (LoginMode::Client, false) if project_login => (
+                Text::ClientId,
+                Text::YandexSignIn,
+                if self.browser_cancel.is_some() {
+                    Text::Cancel
+                } else {
+                    Text::EnterToken
+                },
+            ),
             (LoginMode::Client, false) => (Text::ClientId, Text::SignIn, Text::EnterToken),
             (LoginMode::Code(_), false) => (Text::BrowserCode, Text::Confirm, Text::StartOver),
             (LoginMode::Token, false) => (Text::Token, Text::Confirm, Text::BrowserSignIn),
@@ -341,12 +363,13 @@ impl App {
         label(window, LABEL, self.language.text(prompt));
         label(window, LOGIN, self.language.text(button));
         label(window, SWITCH, self.language.text(switch));
-        visible(window, INPUT, !self.signed);
+        visible(window, LABEL, !project_login);
+        visible(window, INPUT, !self.signed && !project_login);
         visible(window, LOGIN, !self.signed);
         visible(
             window,
             REGISTER,
-            !self.signed && matches!(self.mode, LoginMode::Client),
+            !self.signed && !project_login && matches!(self.mode, LoginMode::Client),
         );
         visible(window, TOGGLE, self.signed);
         visible(window, OPEN, self.signed);
@@ -367,11 +390,22 @@ impl App {
         self.refresh_controls();
     }
 
+    fn project_login(&self) -> bool {
+        !self.signed && matches!(self.mode, LoginMode::Client) && self.project_client_id.is_some()
+    }
+
     fn refresh_controls(&self) {
         let window = self.window;
         let idle = self.cancel.is_none() && !self.signing && !self.quitting;
         for id in [FOLDER, BROWSE, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
+        }
+        if let Some(cancelled) = &self.browser_cancel {
+            enable(
+                window,
+                SWITCH,
+                !self.quitting && !cancelled.load(Ordering::Relaxed),
+            );
         }
         label(window, TOGGLE, self.action_label());
         enable(
@@ -456,11 +490,31 @@ impl App {
             return Ok(());
         }
         let input = text(self.window, INPUT).to_string_lossy().trim().to_owned();
-        if input.is_empty() {
-            return Err(Text::SignInRequired.into());
-        }
         if matches!(self.mode, LoginMode::Client) {
-            let request = credentials::authorization(&input)?;
+            let client_id = self.project_client_id.as_deref().unwrap_or(&input);
+            if self.project_client_id.is_some() && credentials::uses_browser_callback()? {
+                let login = credentials::BrowserLogin::new(client_id)?;
+                shell_open(
+                    self.window,
+                    w!("open"),
+                    OsStr::new(login.request.url.as_str()),
+                )?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let running = cancelled.clone();
+                let notices = self.notices.clone();
+                let language = self.language;
+                thread::Builder::new()
+                    .name("browser-sign-in".into())
+                    .spawn(move || {
+                        notices.send(Event::BrowserCode(login.receive(&running, language)));
+                    })?;
+                self.browser_cancel = Some(cancelled);
+                self.signing = true;
+                self.layout();
+                self.set_status(Text::ApproveInBrowser);
+                return Ok(());
+            }
+            let request = credentials::authorization(client_id)?;
             shell_open(self.window, w!("open"), OsStr::new(request.url.as_str()))?;
             self.mode = LoginMode::Code(Arc::new(request));
             label(self.window, INPUT, "");
@@ -471,10 +525,21 @@ impl App {
             }
             return Ok(());
         }
+        if input.is_empty() {
+            return Err(Text::SignInRequired.into());
+        }
         let request = match &self.mode {
             LoginMode::Code(value) => Some(value.clone()),
             _ => None,
         };
+        self.finish_login(request, input)
+    }
+
+    fn finish_login(
+        &mut self,
+        request: Option<Arc<credentials::Authorization>>,
+        input: String,
+    ) -> Result<()> {
         let notices = self.notices.clone();
         thread::Builder::new()
             .name("disk-login".into())
@@ -516,6 +581,9 @@ impl App {
             }
             EXIT => {
                 self.quitting = true;
+                if let Some(cancelled) = &self.browser_cancel {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
                 self.pause()?;
                 if self.signing {
                     self.set_status(Text::FinishingSignIn);
@@ -536,7 +604,7 @@ impl App {
                     label(self.window, FOLDER, path);
                 }
             }
-            REGISTER if !self.signed && !self.signing => {
+            REGISTER if !self.signed && !self.signing && self.project_client_id.is_none() => {
                 message(
                     self.window,
                     self.language.text(Text::Registration),
@@ -548,18 +616,27 @@ impl App {
                     OsStr::new("https://oauth.yandex.ru/client/new"),
                 )?;
             }
-            SWITCH if self.cancel.is_none() && !self.signing => {
-                self.mode = if !self.signed && matches!(self.mode, LoginMode::Client) {
-                    LoginMode::Token
-                } else {
-                    LoginMode::Client
-                };
-                self.signed = false;
-                label(self.window, INPUT, "");
-                self.layout();
-                self.set_status(Text::SignInToConnect);
-                unsafe {
-                    SetFocus(GetDlgItem(self.window, INPUT));
+            SWITCH => {
+                if let Some(cancelled) = &self.browser_cancel {
+                    cancelled.store(true, Ordering::Relaxed);
+                    self.set_status(Text::FinishingSignIn);
+                    self.refresh_controls();
+                } else if self.cancel.is_none() && !self.signing && !self.quitting {
+                    self.mode = if !self.signed && matches!(self.mode, LoginMode::Client) {
+                        LoginMode::Token
+                    } else {
+                        LoginMode::Client
+                    };
+                    self.signed = false;
+                    label(self.window, INPUT, "");
+                    self.layout();
+                    self.set_status(Text::SignInToConnect);
+                    unsafe {
+                        SetFocus(GetDlgItem(
+                            self.window,
+                            if self.project_login() { LOGIN } else { INPUT },
+                        ));
+                    }
                 }
             }
             LOGIN => self.login()?,
@@ -571,6 +648,24 @@ impl App {
     fn notifications(&mut self) -> Result<()> {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::BrowserCode(result) => {
+                    let cancelled = self
+                        .browser_cancel
+                        .take()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    self.signing = false;
+                    self.layout();
+                    if cancelled || self.quitting {
+                        self.set_status(Text::LoginCancelled);
+                    } else {
+                        match result {
+                            Ok((request, code)) => {
+                                self.finish_login(Some(Arc::new(request)), code)?
+                            }
+                            Err(error) => self.set_error(Text::SignInFailed, error),
+                        }
+                    }
+                }
                 Event::Signed(result) => {
                     self.signing = false;
                     if let Err(error) = result {

@@ -9,9 +9,10 @@ YadClient connects Yandex Disk to a separate folder in Windows File Explorer. Yo
 Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Choose an empty folder or enter a new path. If you also use the official Yandex Disk client, choose a separate folder for YadClient.
 
 1. Build the client using the commands below and run `target\release\yadclient-gui.exe`. Its window opens and a tray icon appears near the clock. Windows may put the icon under **Show hidden icons**.
-2. Select **Create application** if you need a client ID. On Yandex's registration page, choose **For API access or debugging**, enter an application name and contact email, and select the Disk permissions `cloud_api:disk.read`, `cloud_api:disk.write` and `cloud_api:disk.info`. Yandex supplies the redirect address for this application type. Create the application and copy the **ClientID** from its details. [Register an application](https://oauth.yandex.ru/client/new/) · [Yandex registration guide](https://yandex.com/dev/id/doc/en/register-api)
-3. Enter the client ID in YadClient and select **Sign in**. Grant access in your browser and enter the confirmation code back in YadClient. To use an existing OAuth token, select **Enter token**. YadClient checks access and saves the token in Windows Credential Manager. [Yandex confirmation code flow](https://yandex.com/dev/id/doc/en/codes/screen-code)
-4. Choose a folder and select **Connect**. A new profile suggests **My Disk** or **Мой Диск** under your Windows user folder, depending on your Windows display language. Select **Open folder** to browse it.
+2. In a build with a shared application, select **Sign in with Yandex**. Choose your account in the browser and allow YadClient to access your Disk. The browser sends confirmation back to the client. If the publisher selected the screen-code flow, enter the code shown by Yandex in the app. Each user's token is saved in their own Windows Credential Manager. [Yandex browser authorization](https://yandex.com/dev/id/doc/en/codes/code-url)
+3. Choose a folder and select **Connect**. A new profile suggests **My Disk** or **Мой Диск** under your Windows user folder, depending on your Windows display language. Select **Open folder** to browse it.
+
+If you see **Yandex application client ID**, the build has no shared application configured. Enter the client ID of your own screen-code application or select **Enter token**. [Configure a distribution build](#one-application-for-all-users)
 
 Use the **Language** list to choose **English**, **Русский** or **Windows default**. Windows default selects Russian for a Russian display language and English otherwise. The window and tray menu switch immediately, including during sign-in. The command-line help, sign-in prompts and status output use the saved preference the next time you run a command. Switching languages preserves the folder path.
 
@@ -21,13 +22,14 @@ Closing the window keeps the client running in the system tray. Click the icon t
 
 ```powershell
 $client = (Resolve-Path .\target\release\yadclient.exe).Path
-$clientId = Read-Host 'Yandex application client ID'
-& $client login $clientId
+& $client login
 $folder = Join-Path $env:USERPROFILE 'My Disk'
 & $client run $folder
 ```
 
-`run` stays in the foreground until you press Ctrl+C. The first directory scan can take time on a large Disk. Use `login` without a client ID to enter an existing token at a hidden prompt. The `YADISK_TOKEN` environment variable takes precedence over a saved token. If access expires or is revoked, sign in again and restart the client. Use `gui` to open the desktop window and `--help` to list all commands.
+In a build without a shared client ID, `login` prompts for a token with input hidden.
+
+`run` stays in the foreground until you press Ctrl+C. The first directory scan can take time on a large Disk. Use `login --token` to enter an existing token at a hidden prompt or `login <ClientID>` to use your own screen-code application. Redirected standard input for `login` still accepts a token. The `YADISK_TOKEN` environment variable takes precedence over a saved token for sync. If access expires or is revoked, sign in again and restart the client. Use `gui` to open the desktop window and `--help` to list all commands.
 
 ### Background sync
 
@@ -52,6 +54,15 @@ Check the queue with `status` before using `detach` to unregister a stopped fold
 - When replacing an existing file, the client stages the new version, verifies its MD5, moves the previous version to Disk Trash, then renames the upload. Concurrent edits preserve both versions. The local copy has `conflict` or `конфликт` in its name. Replacing a file needs temporary cloud space, and items in Trash continue to count against your quota. [Yandex Disk conditional deletion](https://yandex.ru/dev/yandex-360/disk/rest/ru/reference/delete)
 - Deleting a synced file in Explorer moves it to Yandex Disk Trash. Network errors, quota limits and interrupted uploads keep local work pending for a retry.
 - The client skips symbolic links and Windows junctions. It assigns distinct local names for names Windows cannot represent and for names that differ only by case.
+
+## One application for all users
+
+The project owner registers **YadClient** once in Yandex OAuth. The same public client ID can ship in every build. Each user grants access to their own Disk. YadClient exchanges authorization codes using PKCE with S256. [Yandex OAuth](https://yandex.com/dev/id/doc/en/codes/code-url)
+
+1. Create an application **For user authorization**, choose the **Web services** platform and register the exact redirect URI `http://127.0.0.1:38651/oauth/callback`. Select the Disk permissions `cloud_api:disk.read`, `cloud_api:disk.write` and `cloud_api:disk.info`. [Create an application](https://oauth.yandex.ru/client/new/id/) · [Yandex registration guide](https://yandex.com/dev/id/doc/en/register-auth)
+2. Copy the public **ClientID** from the app details. In PowerShell, run `$env:YADCLIENT_CLIENT_ID = Read-Host 'Public YadClient client ID'` before `cargo build --release --locked`. Both executables will contain the ID. You can also set this variable at runtime to try a local build.
+
+If the project already uses an application **For API access or debugging**, set `$env:YADCLIENT_REDIRECT_URI = 'https://oauth.yandex.ru/verification_code'` before building. Yandex fixes the redirect URI for this application type. Users enter the code from their browser once when signing in. [API access apps](https://yandex.com/dev/id/doc/en/register-api) · [Yandex confirmation code flow](https://yandex.com/dev/id/doc/en/codes/screen-code)
 
 ## Build and test
 
