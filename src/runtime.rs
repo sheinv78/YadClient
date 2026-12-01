@@ -204,7 +204,9 @@ pub(crate) fn desktop_session(
         return Err(Text::FolderOverlap.into());
     }
     // Завершаем прерванную смену папки только для того же поколения регистрации.
-    if let Some(old) = &previous.previous {
+    if let Some(old) = &previous.previous
+        && old.path != path
+    {
         let _lock = StopEvent::new(&old.path, cancelled)?;
         old.retire(storage)?;
         let mut recovered = previous.clone();
@@ -657,7 +659,6 @@ fn cleanup_startup() -> Result<()> {
 }
 
 pub fn uninstall_cleanup() -> Result<()> {
-    cleanup_startup()?;
     if let Ok(settings) = Settings::load()
         && let Ok(path) = fs::canonicalize(settings.folder)
         && cloud::installed_registration(&path).unwrap_or(false)
@@ -676,5 +677,6 @@ pub fn uninstall_cleanup() -> Result<()> {
             eprintln!("Preserving sync root during uninstall: {error}");
         }
     }
-    crate::drive::cleanup()
+    crate::drive::cleanup()?;
+    cleanup_startup()
 }

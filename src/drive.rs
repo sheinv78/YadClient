@@ -120,13 +120,13 @@ impl Drive {
         if target(&device)?.is_some() {
             return Err(Text::DriveOccupied.into());
         }
+        define(&device, &path, DDD_NO_BROADCAST_SYSTEM)?;
         let mount = Self {
             letter,
             link: OsString::from(format!(r"\??\{device}")),
             device,
             target: path,
         };
-        define(&mount.device, &mount.target, DDD_NO_BROADCAST_SYSTEM)?;
         define(&format!("{letter}:"), &mount.link, 0)?;
         Ok(mount)
     }

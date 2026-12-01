@@ -69,7 +69,7 @@ function Assert-SameFile([string]$Source, [string]$Copy) {
 # Проверка создаёт профиль с настройками и проходит настоящий цикл установки Windows Installer.
 if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $installed) -or
     (Test-Path -LiteralPath $shortcut) -or @(Get-Registration).Count -or
-    (Get-ItemPropertyValue -Path $runKey -Name YadClient -ErrorAction SilentlyContinue)) {
+    (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).YadClient) {
     throw 'Run this test in a clean Windows profile without YadClient.'
 }
 $null = New-Item -ItemType Directory -Path $scratch -Force
@@ -135,7 +135,7 @@ try {
     Invoke-Installer fa $package repair
     Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
     Invoke-Installer x $package uninstall
-    if (Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient -ErrorAction SilentlyContinue) {
+    if ((Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).YadClient) {
         throw 'The installed startup command remains after uninstall.'
     }
     if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $shortcut) -or
@@ -155,7 +155,9 @@ try {
 } finally {
     Pop-Location
     foreach ($entry in @(Get-Registration)) { Invoke-Installer x $entry.ProductCode cleanup }
-    Remove-ItemProperty -LiteralPath $runKey -Name YadClient -ErrorAction SilentlyContinue
+    if ((Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).YadClient) {
+        Remove-ItemProperty -LiteralPath $runKey -Name YadClient
+    }
     if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings }
     if ((Test-Path -LiteralPath $data) -and !(Get-ChildItem -LiteralPath $data -Force)) {
         [IO.Directory]::Delete($data)

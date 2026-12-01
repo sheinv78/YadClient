@@ -5,6 +5,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr;
+use std::sync::Mutex;
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::Provider::{
     StorageProviderHydrationPolicy, StorageProviderInSyncPolicy, StorageProviderPopulationPolicy,
@@ -25,6 +26,8 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const PROVIDER: GUID = GUID::from_u128(0xa734d8db_26e6_42da_ae99_a46d07a81a7c);
+// Проводник меняет общий список корней процесса даже при регистрации разных папок.
+static REGISTRATION: Mutex<()> = Mutex::new(());
 
 fn user_sid() -> io::Result<String> {
     let mut raw = ptr::null_mut();
@@ -135,6 +138,7 @@ pub(crate) fn installed_registration(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn register(path: &Path, identity: &[u8], existing_root: bool) -> Result<()> {
+    let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     let sid = user_sid()?;
     let id = root_id(path, &sid)?;
     let folder_path = shell_path(path);
@@ -188,6 +192,7 @@ pub(super) fn register(path: &Path, identity: &[u8], existing_root: bool) -> Res
 }
 
 pub(super) fn unregister(path: &Path) -> Result<bool> {
+    let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     let id = HSTRING::from(root_id(path, &user_sid()?)?);
     if lookup(&id)?.is_none() {
         return Ok(false);
@@ -197,6 +202,7 @@ pub(super) fn unregister(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn present_at(root: &Path, visible: &Path) -> Result<()> {
+    let _guard = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     let sid = user_sid()?;
     let id = root_id(root, &sid)?;
     let key = format!(

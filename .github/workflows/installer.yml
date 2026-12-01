@@ -6,6 +6,12 @@ on:
     tags: ['v*']
     paths:
       - 'installer/**'
+      - 'src/**'
+      - 'tests/**'
+      - 'assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
       - '.config/dotnet-tools.json'
       - '.github/workflows/installer.yml'
   workflow_dispatch:
