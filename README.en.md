@@ -4,6 +4,29 @@
 
 YadClient connects Yandex Disk to a separate folder in Windows File Explorer. You can browse names and file sizes immediately and download file contents by opening them. Create, edit, move, rename or delete files in that folder to sync your changes back to Yandex Disk. The client is written in Rust and uses the Windows Cloud Files API and the Yandex Disk REST API. [Windows Cloud Files API](https://learn.microsoft.com/en-us/windows/win32/cfapi/build-a-cloud-file-sync-engine) · [Yandex Disk REST API](https://yandex.ru/dev/yandex-360/disk/rest/ru/)
 
+## Why YadClient?
+
+I wanted to choose where my Yandex Disk folder lives, edit files directly from File Explorer, and leave sync running all day. Between edits the client is just waiting for changes, so its idle memory use matters.
+
+On one Windows 11 PC, YadClient used **64% less private RAM** than the official Yandex Disk client. YadClient had the larger total working set.
+
+| Idle memory, MiB | YadClient 0.1.0 | Yandex Disk 4.30.3.5933 |
+|---|---:|---:|
+| Private pages resident in RAM | 6.9 | 18.9 |
+| Private committed memory, including pages outside RAM | 8.6 | 83.1 |
+| Total working set, including shared pages in RAM | 99.6 | 76.4 |
+
+<details>
+<summary>Measurement conditions and how to repeat the comparison</summary>
+
+Measured on December 1, 2026, on Windows 11 x64, build 26300.10075. Both clients were connected to the same Disk and waiting for changes. When sampling began, YadClient had been running for 7 minutes and the official client for 4 days and 6 hours. YadClient was built in `release` mode from commit `9704f72`.
+
+I sampled both clients with `GetProcessMemoryInfo` every 5 seconds for 2 minutes and summed the readings across each client's processes at each step. The table shows the median of the 25 totals for each metric. YadClient ran one process, `yadclient-gui.exe`. Yandex Disk ran `YandexDisk4.exe` and its child process `crashpad_handler.exe`.
+
+To repeat the measurement, select the `Working Set - Private`, `Private Bytes`, and `Working Set` counters in the `Process` group in Windows Performance Monitor (`perfmon`). Use the parent process ID to identify Yandex Disk’s child process. The total working set includes shared library pages that can be counted in more than one process. [Windows memory counter definitions](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
+
+</details>
+
 ## Connect your folder
 
 Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Choose an empty folder or enter a new path. If you also use the official Yandex Disk client, choose a separate folder for YadClient.
