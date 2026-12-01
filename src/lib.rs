@@ -2,6 +2,7 @@ mod catalog;
 mod cloud;
 mod credentials;
 mod disk;
+mod drive;
 mod i18n;
 mod journal;
 mod names;
@@ -31,7 +32,7 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
-const HELP_RU: &str = "YadClient — Яндекс Диск отдельной папкой в Windows
+const HELP_RU: &str = "YadClient — Яндекс Диск как диск с буквой или отдельная папка в Windows
 
   yadclient gui                 Открыть окно клиента и значок в трее
   yadclient login               Войти через Яндекс с приложением из сборки
@@ -48,7 +49,7 @@ const HELP_RU: &str = "YadClient — Яндекс Диск отдельной п
 
 Изменения в этой папке синхронизируются с Яндекс Диском. Удалённые файлы попадают в корзину Диска.";
 
-const HELP_EN: &str = "YadClient — Yandex Disk as a separate Windows folder
+const HELP_EN: &str = "YadClient — Yandex Disk as a drive letter or a separate folder in Windows
 
   yadclient gui                  Open the desktop window and tray icon
   yadclient login                Sign in to Yandex with the bundled application
@@ -122,6 +123,7 @@ fn command_line(language: Language) -> Result<()> {
         ("status", 2) => runtime::status(path()?, language),
         ("autostart", 2) => runtime::autostart(Some(path()?)),
         ("autostart-off", 1) => runtime::autostart(None),
+        ("uninstall-cleanup", 1) => runtime::uninstall_cleanup(),
         ("detach", 2) => cloud::detach(path()?),
         _ => Err(Text::InvalidArguments.into()),
     }

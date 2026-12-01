@@ -115,16 +115,30 @@ fn registered_value_matches(key: &str, name: &str, expected: &[u16]) -> bool {
     result == ERROR_SUCCESS && length == capacity && buffer.strip_suffix(&[0]) == Some(expected)
 }
 
-pub(super) fn register(path: &Path, identity: &[u8], existing_root: bool) -> Result<()> {
-    let sid = user_sid()?;
-    let id = root_id(path, &sid)?;
-    let folder_path = shell_path(path);
+fn application_icon() -> Result<HSTRING> {
     let executable = std::env::current_exe()?;
     let gui = executable.with_file_name("yadclient-gui.exe");
     let executable = if gui.is_file() { gui } else { executable };
     let mut icon = shell_path(&executable).to_os_string();
     icon.push(",-102");
-    let icon = HSTRING::from(icon.as_os_str());
+    Ok(HSTRING::from(icon.as_os_str()))
+}
+
+pub(crate) fn installed_registration(path: &Path) -> Result<bool> {
+    let id = root_id(path, &user_sid()?)?;
+    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}");
+    Ok(registered_value_matches(
+        &key,
+        "IconResource",
+        &application_icon()?,
+    ))
+}
+
+pub(super) fn register(path: &Path, identity: &[u8], existing_root: bool) -> Result<()> {
+    let sid = user_sid()?;
+    let id = root_id(path, &sid)?;
+    let folder_path = shell_path(path);
+    let icon = application_icon()?;
     // У подключённой папки Cloud Files уже проверил владельца и идентификатор.
     // Загружаем службы регистрации Проводника только при расхождении записей.
     if existing_root && let Some(name) = path.file_name() {
@@ -180,4 +194,23 @@ pub(super) fn unregister(path: &Path) -> Result<bool> {
     }
     StorageProviderSyncRootManager::Unregister(&id)?;
     Ok(true)
+}
+
+pub(crate) fn present_at(root: &Path, visible: &Path) -> Result<()> {
+    let sid = user_sid()?;
+    let id = root_id(root, &sid)?;
+    let key = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{id}\UserSyncRoots"
+    );
+    let path = shell_path(visible);
+    if registered_value_matches(&key, &sid, &path) {
+        return Ok(());
+    }
+    let Some(info) = lookup(&id.into())? else {
+        return Ok(());
+    };
+    let folder = StorageFolder::GetFolderFromPathAsync(&path)?.join()?;
+    info.SetPath(&folder)?;
+    StorageProviderSyncRootManager::Register(&info)?;
+    Ok(())
 }

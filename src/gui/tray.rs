@@ -79,20 +79,24 @@ impl Tray {
         status: &str,
         action: &str,
         enabled: bool,
-        open: bool,
+        open: Option<Text>,
     ) -> Result<i32> {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return Err(io::Error::last_os_error().into());
         }
         let toggle_flags = if enabled { MF_STRING } else { MF_GRAYED };
-        let open_flags = if open { MF_STRING } else { MF_GRAYED };
+        let open_flags = if open.is_some() { MF_STRING } else { MF_GRAYED };
         let summary = status.lines().next().unwrap_or(status).replace('&', "&&");
         let items = [
             (MF_GRAYED, 0, summary.as_str()),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, SHOW, language.text(Text::OpenApp)),
-            (open_flags, OPEN, language.text(Text::OpenFolder)),
+            (
+                open_flags,
+                OPEN,
+                language.text(open.unwrap_or(Text::OpenFolder)),
+            ),
             (toggle_flags, TOGGLE, action),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, EXIT, language.text(Text::Exit)),

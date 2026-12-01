@@ -14,6 +14,8 @@ $data = Join-Path $local 'YadClient'
 $installed = Join-Path $local 'Programs/YadClient'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'YadClient.lnk'
 $upgradeCode = '{B46BBDA0-C4D4-4261-8DE2-AEA03166750E}'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$guiCommand = '"' + (Join-Path $installed 'yadclient-gui.exe') + '" --startup'
 
 Add-Type -Namespace YadClientTest -Name Installer -MemberDefinition @'
 [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -66,7 +68,8 @@ function Assert-SameFile([string]$Source, [string]$Copy) {
 
 # Проверка создаёт профиль с настройками и проходит настоящий цикл установки Windows Installer.
 if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $installed) -or
-    (Test-Path -LiteralPath $shortcut) -or @(Get-Registration).Count) {
+    (Test-Path -LiteralPath $shortcut) -or @(Get-Registration).Count -or
+    (Get-ItemPropertyValue -Path $runKey -Name YadClient -ErrorAction SilentlyContinue)) {
     throw 'Run this test in a clean Windows profile without YadClient.'
 }
 $null = New-Item -ItemType Directory -Path $scratch -Force
@@ -89,8 +92,13 @@ try {
 
     Invoke-Installer i $previous install
     Assert-Version '0.0.1'
+    if (!(Test-Path -LiteralPath $runKey)) { $null = New-Item -Path $runKey }
+    Set-ItemProperty -LiteralPath $runKey -Name YadClient -Value $guiCommand
     Invoke-Installer i $package upgrade
     Assert-Version $version
+    if ((Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient) -cne $guiCommand) {
+        throw 'Upgrade changed the startup command.'
+    }
     Invoke-Installer i $previous downgrade @(1603, 1638)
     Assert-Version $version
 
@@ -127,6 +135,9 @@ try {
     Invoke-Installer fa $package repair
     Assert-SameFile (Join-Path $binaries 'yadclient.exe') $cli
     Invoke-Installer x $package uninstall
+    if (Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient -ErrorAction SilentlyContinue) {
+        throw 'The installed startup command remains after uninstall.'
+    }
     if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $shortcut) -or
         (Test-Path -LiteralPath 'HKCU:\Software\YadClient\Installer') -or @(Get-Registration).Count) {
         throw 'Package files or registration remain after uninstall.'
@@ -134,9 +145,17 @@ try {
     if ([IO.File]::ReadAllText($sentinel) -cne 'local data' -or [IO.File]::ReadAllText($settings) -cne $config) {
         throw 'Uninstall changed the sync folder or the user settings.'
     }
+    Invoke-Installer i $package reinstall
+    $portable = '"' + (Join-Path $scratch 'portable/yadclient-gui.exe') + '" --startup'
+    Set-ItemProperty -LiteralPath $runKey -Name YadClient -Value $portable
+    Invoke-Installer x $package removeWithPortableStartup
+    if ((Get-ItemPropertyValue -LiteralPath $runKey -Name YadClient) -cne $portable) {
+        throw 'Uninstall changed the startup command of another installation.'
+    }
 } finally {
     Pop-Location
     foreach ($entry in @(Get-Registration)) { Invoke-Installer x $entry.ProductCode cleanup }
+    Remove-ItemProperty -LiteralPath $runKey -Name YadClient -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings }
     if ((Test-Path -LiteralPath $data) -and !(Get-ChildItem -LiteralPath $data -Force)) {
         [IO.Directory]::Delete($data)

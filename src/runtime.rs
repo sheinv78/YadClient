@@ -1,9 +1,11 @@
 use crate::{
-    Result, catalog,
+    Result, catalog, cloud,
     cloud::Connection,
     credentials,
     disk::Disk,
+    drive::Drive,
     i18n::{Language, Text},
+    settings::{MountMode, PreviousRoot, Settings},
     wide,
 };
 use std::ffi::OsString;
@@ -110,18 +112,207 @@ pub enum Progress {
     Retrying(String),
 }
 
-pub fn run_observed(
-    path: &Path,
-    cancelled: &AtomicBool,
-    report: impl FnMut(Progress),
-) -> Result<()> {
-    let disk = Disk::new(&credentials::read()?)?;
-    serve_with(path, true, disk, &storage()?, cancelled, report)
-}
-
 fn storage() -> Result<PathBuf> {
     let data = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
     Ok(fs::canonicalize(data)?.join("YadClient"))
+}
+
+fn canonical_destination(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Text::FolderRequired.into());
+    }
+    let path = std::path::absolute(path)?;
+    for ancestor in path.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(base) => {
+                let rest = path.strip_prefix(ancestor)?;
+                return Ok(if rest.as_os_str().is_empty() {
+                    base
+                } else {
+                    base.join(rest)
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Text::DirectoryRequired.into())
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| PathBuf::from(p.as_os_str().to_string_lossy().to_uppercase());
+    let (a, b) = (key(a), key(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+impl PreviousRoot {
+    fn inspect(&self, storage: &Path) -> Result<bool> {
+        if !self.path.try_exists()? {
+            return Ok(false);
+        }
+        let Some(binding) = cloud::binding(&self.path)? else {
+            return Ok(false);
+        };
+        if binding.account != self.account || binding.generation != self.generation {
+            return Ok(false);
+        }
+        let state = state_directory(&self.path, storage, &binding)?;
+        let sync = catalog::Sync::open(&self.path, state, &self.account)?;
+        if sync.local_status()? != (0, None, 0) {
+            return Err(Text::FolderPending.into());
+        }
+        Ok(true)
+    }
+
+    fn retire(&self, storage: &Path) -> Result<()> {
+        if self.inspect(storage)? {
+            cloud::detach(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn run_desktop(
+    previous: &Settings,
+    requested: Settings,
+    cancelled: &AtomicBool,
+    ready: impl FnMut(),
+    report: impl FnMut(Progress),
+) -> Result<()> {
+    desktop_session(
+        previous,
+        requested,
+        Disk::new(&credentials::read()?)?,
+        &storage()?,
+        cancelled,
+        ready,
+        report,
+    )
+}
+
+pub(crate) fn desktop_session(
+    previous: &Settings,
+    mut requested: Settings,
+    disk: Disk,
+    storage: &Path,
+    cancelled: &AtomicBool,
+    mut ready: impl FnMut(),
+    report: impl FnMut(Progress),
+) -> Result<()> {
+    let path = canonical_destination(&requested.folder)?;
+    if path.parent().is_none() || overlaps(&path, storage) {
+        return Err(Text::FolderOverlap.into());
+    }
+    // Завершаем прерванную смену папки только для того же поколения регистрации.
+    if let Some(old) = &previous.previous {
+        let _lock = StopEvent::new(&old.path, cancelled)?;
+        old.retire(storage)?;
+        let mut recovered = previous.clone();
+        recovered.previous = None;
+        recovered.save_in(storage)?;
+    }
+    requested.previous = None;
+    let current = if previous.folder.try_exists()? {
+        let original = fs::canonicalize(&previous.folder)?;
+        if original != path {
+            cloud::binding(&original)?.map(|b| PreviousRoot {
+                path: original,
+                account: b.account,
+                generation: b.generation,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut old_lock = if let Some(old) = &current {
+        if overlaps(&old.path, &path) {
+            return Err(Text::FolderOverlap.into());
+        }
+        let lock = StopEvent::new(&old.path, cancelled)?;
+        old.inspect(storage)?;
+        Some(lock)
+    } else {
+        None
+    };
+    // Перед созданием каталога проверяем его ближайшего существующего родителя.
+    if !path.try_exists()? {
+        for parent in path.ancestors().skip(1) {
+            if parent.try_exists()? {
+                if cloud::binding(parent)?.is_some() {
+                    return Err(Text::InsideCloudFolder.into());
+                }
+                break;
+            }
+        }
+    }
+    fs::create_dir_all(&path)?;
+    let stop = StopEvent::new(&path, cancelled)?;
+    let existing = cloud::binding(&path)?;
+    if existing.is_some() && requested.mode == MountMode::Drive {
+        // После аварийного выхода старая буква могла уже перейти другому устройству.
+        cloud::present_at(&path, &path)?;
+    }
+    if existing.is_none() && fs::read_dir(&path)?.next().transpose()?.is_some() {
+        return Err(Text::EmptyFolderRequired.into());
+    }
+    let mut drive = None;
+    if requested.mode == MountMode::Drive {
+        if !crate::drive::available(requested.letter) {
+            return Err(Text::DriveOccupied.into());
+        }
+        if existing.is_some() && current.is_none() {
+            drive = Some(Drive::mount(requested.letter, &path)?);
+        }
+    }
+    let mut committed = false;
+    let result = serve_session(
+        &path,
+        true,
+        disk,
+        storage,
+        &stop,
+        |_| {
+            if let Some(old) = &current {
+                old.inspect(storage)?;
+            }
+            if requested.mode == MountMode::Drive && drive.is_none() {
+                drive = Some(Drive::mount(requested.letter, &path)?);
+            }
+            if drive.is_some() {
+                cloud::present_at(&path, &Drive::path(requested.letter))?;
+            }
+            requested.resume = true;
+            requested.previous = current.clone();
+            requested.save_in(storage)?;
+            committed = true;
+            if let Some(old) = &current {
+                if let Err(error) = old.retire(storage) {
+                    previous.save_in(storage)?;
+                    committed = false;
+                    return Err(error);
+                }
+                requested.previous = None;
+                requested.save_in(storage)?;
+            }
+            drop(old_lock.take());
+            ready();
+            Ok(())
+        },
+        report,
+    );
+    if drive.is_some() && cloud::binding(&path)?.is_some() {
+        cloud::present_at(&path, &path)?;
+    }
+    if !committed
+        && existing.is_none()
+        && fs::read_dir(&path)?.next().is_none()
+        && cloud::binding(&path)?.is_some()
+    {
+        cloud::detach(&path)?;
+    }
+    result
 }
 
 fn state_directory(
@@ -188,11 +379,23 @@ pub(crate) fn serve_with(
     disk: Disk,
     storage: &Path,
     cancelled: &AtomicBool,
-    mut report: impl FnMut(Progress),
+    report: impl FnMut(Progress),
 ) -> Result<()> {
     fs::create_dir_all(path)?;
     let path = fs::canonicalize(path)?;
     let stop = StopEvent::new(&path, cancelled)?;
+    serve_session(&path, reconnect, disk, storage, &stop, |_| Ok(()), report)
+}
+
+fn serve_session(
+    path: &Path,
+    reconnect: bool,
+    disk: Disk,
+    storage: &Path,
+    stop: &StopEvent<'_>,
+    ready: impl FnOnce(&cloud::Binding) -> Result<()>,
+    mut report: impl FnMut(Progress),
+) -> Result<()> {
     unsafe {
         SetConsoleCtrlHandler(Some(interrupt), TRUE);
     }
@@ -213,18 +416,20 @@ pub(crate) fn serve_with(
             Err(error) => return Err(error),
         }
     };
-    let mount_key = std::path::PathBuf::from(path.to_string_lossy().to_uppercase());
-    let storage_key = std::path::PathBuf::from(storage.to_string_lossy().to_uppercase());
-    if mount_key.starts_with(&storage_key) || storage_key.starts_with(&mount_key) {
+    if overlaps(path, storage) {
         return Err("Choose a folder separate from the client state directory".into());
     }
     if stop.stopped() {
         return Ok(());
     }
-    let connection = Connection::open(&path, disk, &account)?;
-    let state_dir = state_directory(&path, storage, &connection.binding)?;
-    let mut sync = catalog::Sync::open(&path, state_dir, &account)?;
-    let changes = Changes::new(&path)?;
+    let connection = Connection::open(path, disk, &account)?;
+    let state_dir = state_directory(path, storage, &connection.binding)?;
+    let mut sync = catalog::Sync::open(path, state_dir, &account)?;
+    let changes = Changes::new(path)?;
+    if stop.stopped() {
+        return Ok(());
+    }
+    ready(&connection.binding)?;
     println!("Cloud folder connected: {}", path.display());
     let mut verified_revision = None;
     let mut full_scan_due = Instant::now();
@@ -265,7 +470,7 @@ pub(crate) fn serve_with(
                 }
             }
         }
-        sync_required |= changes.wait(&stop, delay)?;
+        sync_required |= changes.wait(stop, delay)?;
     }
     Ok(())
 }
@@ -345,7 +550,7 @@ pub fn background(path: &Path) -> Result<()> {
 }
 
 pub fn autostart(path: Option<&Path>) -> Result<()> {
-    let result = if let Some(path) = path {
+    let command = if let Some(path) = path {
         let executable = std::env::current_exe()?;
         let path = std::path::absolute(path)?;
         let mut command = OsString::from("\"");
@@ -357,6 +562,15 @@ pub fn autostart(path: Option<&Path>) -> Result<()> {
             command.push("\\");
         }
         command.push("\"");
+        Some(command)
+    } else {
+        None
+    };
+    set_startup(command)
+}
+
+fn set_startup(command: Option<OsString>) -> Result<()> {
+    let result = if let Some(command) = &command {
         let value = wide(command);
         unsafe {
             RegSetKeyValueW(
@@ -371,8 +585,96 @@ pub fn autostart(path: Option<&Path>) -> Result<()> {
     } else {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, AUTO_RUN, w!("YadClient")) }
     };
-    if result != ERROR_SUCCESS && !(path.is_none() && result == ERROR_FILE_NOT_FOUND) {
+    if result != ERROR_SUCCESS && !(command.is_none() && result == ERROR_FILE_NOT_FOUND) {
         return Err(io::Error::from_raw_os_error(result as i32).into());
     }
     Ok(())
+}
+
+fn startup_command() -> Result<Option<OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = vec![0u16; 32768];
+    let mut size = (buffer.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            AUTO_RUN,
+            w!("YadClient"),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    let end = buffer
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(size as usize / 2);
+    Ok(Some(OsString::from_wide(&buffer[..end])))
+}
+
+fn gui_startup_command() -> Result<OsString> {
+    let mut command = OsString::from("\"");
+    command.push(std::env::current_exe()?.with_file_name("yadclient-gui.exe"));
+    command.push("\" --startup");
+    Ok(command)
+}
+
+pub fn gui_startup_enabled() -> Result<bool> {
+    Ok(startup_command()?.as_ref() == Some(&gui_startup_command()?))
+}
+
+pub fn gui_startup(enable: bool) -> Result<()> {
+    if enable {
+        set_startup(Some(gui_startup_command()?))
+    } else {
+        cleanup_startup()
+    }
+}
+
+fn cleanup_startup() -> Result<()> {
+    let Some(command) = startup_command()? else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe()?;
+    let command = command.to_string_lossy().to_uppercase();
+    for (name, args) in [
+        ("yadclient-gui.exe", " --startup"),
+        ("yadclient.exe", " background "),
+    ] {
+        let prefix = format!("\"{}\"{args}", exe.with_file_name(name).display()).to_uppercase();
+        if command == prefix || (name == "yadclient.exe" && command.starts_with(&prefix)) {
+            return set_startup(None);
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall_cleanup() -> Result<()> {
+    cleanup_startup()?;
+    if let Ok(settings) = Settings::load()
+        && let Ok(path) = fs::canonicalize(settings.folder)
+        && cloud::installed_registration(&path).unwrap_or(false)
+        && let Some(binding) = cloud::binding(&path)?
+    {
+        let cancelled = AtomicBool::new(false);
+        let _lock = StopEvent::new(&path, &cancelled)?;
+        cloud::present_at(&path, &path)?;
+        let root = PreviousRoot {
+            path,
+            account: binding.account,
+            generation: binding.generation,
+        };
+        // Сохраняем регистрацию и журнал, если ещё есть несинхронизированные данные.
+        if let Err(error) = root.retire(&storage()?) {
+            eprintln!("Preserving sync root during uninstall: {error}");
+        }
+    }
+    crate::drive::cleanup()
 }

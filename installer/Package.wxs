@@ -11,6 +11,12 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/sheinv78/YadClient" />
     <Property Id="LIMITUI" Value="1" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <CustomAction Id="CleanupUserIntegration" FileRef="ConsoleExe" ExeCommand="uninstall-cleanup"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanupUserIntegration" Before="RemoveFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ?Client=3' />
+    </InstallExecuteSequence>
     <Property Id="WINDOWSBUILD">
       <RegistrySearch Id="CurrentBuild" Root="HKLM"
                       Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"

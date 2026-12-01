@@ -2,7 +2,7 @@
 
 [Русский](README.md)
 
-YadClient connects Yandex Disk to a separate folder in Windows File Explorer. You can browse names and file sizes immediately and download file contents by opening them. Create, edit, move, rename or delete files in that folder to sync your changes back to Yandex Disk. The client is written in Rust and uses the Windows Cloud Files API and the Yandex Disk REST API. [Windows Cloud Files API](https://learn.microsoft.com/en-us/windows/win32/cfapi/build-a-cloud-file-sync-engine) · [Yandex Disk REST API](https://yandex.ru/dev/yandex-360/disk/rest/ru/)
+YadClient mounts Yandex Disk as a drive letter under **This PC** or as a separate folder in File Explorer. You can browse names and file sizes immediately and download file contents by opening them. Create, edit, move, rename or delete files in that folder to sync your changes back to Yandex Disk. The client is written in Rust and uses the Windows Cloud Files API and the Yandex Disk REST API. [Windows Cloud Files API](https://learn.microsoft.com/en-us/windows/win32/cfapi/build-a-cloud-file-sync-engine) · [Yandex Disk REST API](https://yandex.ru/dev/yandex-360/disk/rest/ru/)
 
 ## Why YadClient?
 
@@ -10,7 +10,7 @@ I wanted to choose my Yandex Disk folder, edit files directly in File Explorer a
 
 ### Benchmarks
 
-The desktop and command-line executables in the MSI take up about **5 MiB** on disk together. Timing and memory were measured with `cargo build --release --locked` on one Windows 11 x64 PC (build 26300.10075).
+The desktop and command-line executables in the MSI take up about **5 MiB** on disk together. Timing and memory were measured in folder mode with `cargo build --release --locked` on one Windows 11 x64 PC (build 26300.10075).
 
 | Operation | Median | Samples after warm-up |
 |---|---:|---:|
@@ -39,11 +39,14 @@ Use Windows 10 version 1709 or later, or Windows 11, and a local NTFS volume. Ch
 
 1. Download and open the Windows x64 MSI, then open **YadClient** from the **Start** menu. The installer works for the current user without administrator rights. A tray icon appears near the clock. [Download the MSI](https://github.com/sheinv78/YadClient/releases/latest)
 2. Select **Sign in with Yandex**. Choose your account in the browser and allow YadClient to access your Disk. Sign-in completes automatically after you grant access. The client saves the token in Windows Credential Manager for your Windows account. [Yandex browser authorization](https://yandex.com/dev/id/doc/en/codes/code-url)
-3. Choose a folder and select **Connect**. A new profile suggests **My Disk** or **Мой Диск** under your Windows user folder, depending on your Windows display language. Select **Open folder** to browse it.
+3. Choose a working folder and select **Connect**. New profiles have **Mount as a drive** enabled and suggest `Y:` when available. Choose another letter or clear the checkbox to use the folder on its own. Both paths show the same files. File Explorer reports the free space on the local volume that holds the working folder.
+4. Enable **Start when I sign in to Windows** to start in the notification area and reconnect at sign-in. If you paused sync, resume it from the window or tray menu.
 
 File Explorer shows the selected folder under its own name with the YadClient icon in the navigation pane. In **Details** view, the **Status** column shows a cloud for an online-only file, a check mark for a local copy, and arrows for changes waiting to sync. If the folder was already connected, it appears in the navigation pane the next time sync starts.
 
-If YadClient is already running from a build folder, choose **Exit** from its tray menu and open the installed copy from **Start**. It picks up your saved settings and account. You can uninstall it from **Installed apps** in Windows. Your Disk folder and settings are preserved.
+If YadClient is already running from a build folder, choose **Exit** from its tray menu and open the installed copy from **Start**. It picks up your saved settings and account. Uninstalling via **Installed apps** removes this installation’s startup entry and drive letter. Your working folder and settings are preserved.
+
+To change the working folder, select **Pause**, wait for sync to stop, choose an empty folder and resume sync. YadClient checks the old folder for pending changes before switching. Fully downloaded files remain there as ordinary local copies. Online files are available at the new location. If the check fails, the previous connection is preserved.
 
 Right-click a file and select **Always keep on this device** to download it for offline use. **Free up space** removes the local copy after the file has synced. Opening it again downloads it from Disk.
 

@@ -585,3 +585,144 @@ fn desktop_worker_reports_sync_and_pauses_cleanly() -> Result<()> {
     assert!(server.state.lock().unwrap().trash.is_empty());
     Ok(())
 }
+
+#[test]
+#[ignore = "mounts a temporary drive and registers temporary NTFS sync roots"]
+fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> {
+    use settings::{MountMode, Settings};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let server = Server::new();
+    let first = TestRoot::new();
+    let second = TestRoot::new();
+    let storage = TestRoot::new();
+    let letter = drive::preferred();
+    let before = Settings {
+        folder: first.0.clone(),
+        resume: false,
+        language: None,
+        mode: MountMode::Folder,
+        letter,
+        previous: None,
+    };
+    let mut desired = before.clone();
+    desired.mode = MountMode::Drive;
+    let alias = drive::Drive::path(letter);
+    let stop = AtomicBool::new(false);
+    let mut wrote = false;
+    let remote_file = PathBuf::from("Архив").join(LEAF);
+    runtime::desktop_session(
+        &before,
+        desired.clone(),
+        server.disk(),
+        &storage.0,
+        &stop,
+        || {},
+        |state| {
+            if state != runtime::Progress::Current {
+                return;
+            }
+            if wrote {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            assert!(drive::Drive::attached(letter));
+            assert_eq!(
+                cloud::location_id(&alias).unwrap(),
+                cloud::location_id(&first.0).unwrap()
+            );
+            assert_eq!(server.state.lock().unwrap().downloads, 0);
+            wait_for_explorer_state(&alias.join(&remote_file), &[1]).unwrap();
+            assert_eq!(
+                external_read(&alias.join(&remote_file)),
+                server.state.lock().unwrap().files[FILE].clone().unwrap()
+            );
+            wait_for_explorer_state(&alias.join(&remote_file), &[2]).unwrap();
+            fs::write(alias.join("from-drive.txt"), b"through the drive").unwrap();
+            wrote = true;
+        },
+    )?;
+    assert!(drive::available(letter));
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/from-drive.txt"].as_deref(),
+        Some(&b"through the drive"[..])
+    );
+    let read = || -> Result<Settings> {
+        Ok(serde_json::from_slice(&fs::read(
+            storage.0.join("desktop.json"),
+        )?)?)
+    };
+    let old = read()?;
+    assert_eq!(old.folder, first.0);
+    let attempt = |path: &Path, mode: MountMode, letter: char| -> Result<()> {
+        let next = Settings {
+            folder: path.to_owned(),
+            mode,
+            letter,
+            ..old.clone()
+        };
+        let stop = AtomicBool::new(false);
+        runtime::desktop_session(
+            &old,
+            next,
+            server.disk(),
+            &storage.0,
+            &stop,
+            || {},
+            |state| {
+                if state == runtime::Progress::Current {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+    };
+    assert!(attempt(&first.0.join("nested"), MountMode::Folder, letter).is_err());
+    assert!(!first.0.join("nested").exists());
+    assert!(attempt(&second.0, MountMode::Drive, 'C').is_err());
+    fs::write(second.0.join("keep.txt"), b"separate")?;
+    assert!(attempt(&second.0, MountMode::Folder, letter).is_err());
+    assert_eq!(fs::read(second.0.join("keep.txt"))?, b"separate");
+    fs::remove_file(second.0.join("keep.txt"))?;
+    fs::write(first.0.join("offline.txt"), b"pending")?;
+    assert!(attempt(&second.0, MountMode::Folder, letter).is_err());
+    assert_eq!(read()?.folder, first.0);
+    assert!(cloud::binding(&first.0)?.is_some());
+    assert!(cloud::binding(&second.0)?.is_none());
+    fs::remove_file(first.0.join("offline.txt"))?;
+    attempt(&second.0, MountMode::Folder, letter)?;
+    assert_eq!(read()?.folder, second.0);
+    assert!(read()?.previous.is_none());
+    assert!(cloud::binding(&first.0)?.is_none());
+    assert!(cloud::binding(&second.0)?.is_some());
+    assert_eq!(
+        fs::read(first.0.join("from-drive.txt"))?,
+        b"through the drive"
+    );
+    assert!(second.0.join("from-drive.txt").exists());
+    assert!(drive::available(letter));
+    assert!(server.state.lock().unwrap().trash.is_empty());
+    // После аварийного выхода следующий запуск снимает только ссылки этой установки.
+    std::mem::forget(drive::Drive::mount(letter, &second.0)?);
+    drive::cleanup()?;
+    assert!(drive::available(letter));
+    let name = format!("{letter}:");
+    assert!(
+        Command::new("subst")
+            .arg(&name)
+            .arg(&second.0)
+            .status()?
+            .success()
+    );
+    let refused = drive::Drive::mount(letter, &first.0).is_err();
+    let cleanup = drive::cleanup();
+    let preserved = cloud::location_id(&alias);
+    assert!(
+        Command::new("subst")
+            .args([&name, "/D"])
+            .status()?
+            .success()
+    );
+    assert!(refused);
+    cleanup?;
+    assert_eq!(preserved?, cloud::location_id(&second.0)?);
+    Ok(())
+}

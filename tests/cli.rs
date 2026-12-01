@@ -15,14 +15,10 @@ fn cli_uses_the_desktop_language_for_help_and_input_errors() -> io::Result<()> {
     let directory = profile.join("YadClient");
     fs::create_dir_all(&directory)?;
     for (language, help, usage) in [
-        (
-            "en",
-            "Yandex Disk as a separate Windows folder",
-            "Invalid arguments.",
-        ),
+        ("en", "Yandex Disk as a drive letter", "Invalid arguments."),
         (
             "ru",
-            "Яндекс Диск отдельной папкой в Windows",
+            "Яндекс Диск как диск с буквой",
             "Проверьте аргументы команды.",
         ),
     ] {

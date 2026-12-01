@@ -19,7 +19,14 @@ impl Drop for TestProcess {
 }
 
 fn launch(profile: &Path, project_id: Option<&str>) -> io::Result<TestProcess> {
+    launch_mode(profile, project_id, false)
+}
+
+fn launch_mode(profile: &Path, project_id: Option<&str>, startup: bool) -> io::Result<TestProcess> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_yadclient-gui"));
+    if startup {
+        command.arg("--startup");
+    }
     command.env_remove("YADCLIENT_CLIENT_ID");
     if let Some(id) = project_id {
         command.env("YADCLIENT_CLIENT_ID", id);
@@ -185,6 +192,12 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         "Sign in to Yandex to connect a folder."
     );
     assert_eq!(field(window, 1012), "Exit");
+    assert_eq!(field(window, 1016), "Mount as a drive");
+    assert_eq!(field(window, 1018), "Start when I sign in to Windows");
+    assert_eq!(
+        unsafe { SendDlgItemMessageW(window, 1016, BM_GETCHECK, 0, 0) },
+        0
+    );
     let mut identifier: NOTIFYICONIDENTIFIER = unsafe { mem::zeroed() };
     identifier.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
     identifier.hWnd = window;
@@ -293,14 +306,24 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     );
     assert!(find_window(pid).is_null());
     assert!(unsafe { Shell_NotifyIconGetRect(&identifier, &mut area) } < 0);
-    let mut restarted = launch(&profile, Some("fixtureclient"))?;
+    let mut restarted = launch_mode(&profile, Some("fixtureclient"), true)?;
     let mut restored = ptr::null_mut();
     wait(
         || {
             restored = find_window(restarted.0.id());
-            !restored.is_null() && unsafe { IsWindowVisible(restored) } != 0
+            !restored.is_null() && !field(restored, 1016).is_empty()
         },
-        "restarted dialog",
+        "startup in the notification area",
+    );
+    assert_eq!(unsafe { IsWindowVisible(restored) }, 0);
+    let mut duplicate = launch_mode(&profile, None, true)?;
+    assert!(duplicate.0.wait()?.success());
+    assert_eq!(unsafe { IsWindowVisible(restored) }, 0);
+    let mut show = launch(&profile, None)?;
+    assert!(show.0.wait()?.success());
+    wait(
+        || unsafe { IsWindowVisible(restored) } != 0,
+        "show the existing startup window",
     );
     assert_eq!(title(restored), "YadClient — Yandex Disk");
     assert_eq!(field(restored, 1001), folder.to_string_lossy());

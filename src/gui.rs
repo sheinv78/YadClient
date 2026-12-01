@@ -1,10 +1,10 @@
 mod tray;
 
 use crate::{
-    Error, Result, cloud, credentials,
+    Error, Result, cloud, credentials, drive,
     i18n::{Language, Text},
     runtime,
-    settings::Settings,
+    settings::{MountMode, Settings},
     wide,
 };
 use std::ffi::{OsStr, OsString};
@@ -46,6 +46,9 @@ const EXIT: i32 = 1012;
 const LANGUAGE_LABEL: i32 = 1013;
 const LANGUAGE: i32 = 1014;
 const FOLDER_LABEL: i32 = 1015;
+const AS_DRIVE: i32 = 1016;
+const LETTER: i32 = 1017;
+const AUTOSTART: i32 = 1018;
 const HIDE: i32 = 1020;
 const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
@@ -63,6 +66,7 @@ enum LoginMode {
 enum Event {
     BrowserCode(Result<(credentials::Authorization, String)>),
     Signed(Result<()>),
+    Connected,
     Progress(runtime::Progress),
     Finished(Result<()>),
 }
@@ -99,6 +103,16 @@ fn label(window: HWND, id: i32, value: impl AsRef<OsStr>) {
 fn enable(window: HWND, id: i32, on: bool) {
     unsafe {
         EnableWindow(GetDlgItem(window, id), i32::from(on));
+    }
+}
+
+fn checked(window: HWND, id: i32) -> bool {
+    unsafe { SendDlgItemMessageW(window, id, BM_GETCHECK, 0, 0) == 1 }
+}
+
+fn check(window: HWND, id: i32, state: bool) {
+    unsafe {
+        SendDlgItemMessageW(window, id, BM_SETCHECK, usize::from(state), 0);
     }
 }
 
@@ -187,6 +201,7 @@ struct App {
     signing: bool,
     browser_cancel: Option<Arc<AtomicBool>>,
     bound: bool,
+    connecting: bool,
     cancel: Option<Arc<AtomicBool>>,
     quitting: bool,
     language: Language,
@@ -205,6 +220,26 @@ impl App {
             Text::SignInToConnect
         };
         let language = settings.language.unwrap_or_else(Language::system);
+        check(window, AS_DRIVE, settings.mode == MountMode::Drive);
+        check(window, AUTOSTART, runtime::gui_startup_enabled()?);
+        let mut index = 0;
+        for letter in 'D'..='Z' {
+            if letter == settings.letter || drive::available(letter) {
+                unsafe {
+                    SendDlgItemMessageW(
+                        window,
+                        LETTER,
+                        CB_ADDSTRING,
+                        0,
+                        wide(format!("{letter}:")).as_ptr() as isize,
+                    );
+                    if letter == settings.letter {
+                        SendDlgItemMessageW(window, LETTER, CB_SETCURSEL, index, 0);
+                    }
+                }
+                index += 1;
+            }
+        }
         Ok(Self {
             window,
             tray: tray::Tray::new(window)?,
@@ -220,6 +255,7 @@ impl App {
             signing: false,
             browser_cancel: None,
             bound,
+            connecting: false,
             cancel: None,
             quitting: false,
             language,
@@ -269,6 +305,8 @@ impl App {
         for (id, message) in [
             (LANGUAGE_LABEL, Text::LanguageLabel),
             (FOLDER_LABEL, Text::Folder),
+            (AS_DRIVE, Text::AsDrive),
+            (AUTOSTART, Text::AtLogon),
             (BROWSE, Text::Browse),
             (REGISTER, Text::CreateApp),
             (STATUS_LABEL, Text::Status),
@@ -318,16 +356,19 @@ impl App {
             if self.signed { 94 } else { 100 },
             16,
         );
-        position(window, STATUS_LABEL, 12, 103 - offset, 302, 10);
-        position(window, STATUS, 12, 115 - offset, 302, 21);
-        position(window, TOGGLE, 12, 138 - offset, 95, 17);
-        position(window, OPEN, 112, 138 - offset, 94, 17);
-        position(window, EXIT, 256, 138 - offset, 58, 17);
+        position(window, AS_DRIVE, 12, 100 - offset, 101, 16);
+        position(window, LETTER, 116, 100 - offset, 35, 100);
+        position(window, AUTOSTART, 160, 100 - offset, 154, 16);
+        position(window, STATUS_LABEL, 12, 124 - offset, 302, 10);
+        position(window, STATUS, 12, 136 - offset, 302, 21);
+        position(window, TOGGLE, 12, 159 - offset, 95, 17);
+        position(window, OPEN, 112, 159 - offset, 94, 17);
+        position(window, EXIT, 256, 159 - offset, 58, 17);
         let mut size = RECT {
             left: 0,
             top: 0,
             right: 326,
-            bottom: 162 - offset,
+            bottom: 183 - offset,
         };
         unsafe {
             let mut outer: RECT = mem::zeroed();
@@ -397,9 +438,11 @@ impl App {
     fn refresh_controls(&self) {
         let window = self.window;
         let idle = self.cancel.is_none() && !self.signing && !self.quitting;
-        for id in [FOLDER, BROWSE, INPUT, LOGIN, REGISTER, SWITCH] {
+        for id in [FOLDER, BROWSE, AS_DRIVE, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
         }
+        enable(window, LETTER, idle && checked(window, AS_DRIVE));
+        enable(window, LANGUAGE, !self.connecting);
         if let Some(cancelled) = &self.browser_cancel {
             enable(
                 window,
@@ -414,6 +457,15 @@ impl App {
             self.signed && !self.stopping() && !self.quitting,
         );
         enable(window, OPEN, self.bound);
+        label(window, OPEN, self.language.text(self.open_label()));
+    }
+
+    fn open_label(&self) -> Text {
+        if self.settings.mode == MountMode::Drive && drive::Drive::attached(self.settings.letter) {
+            Text::OpenDrive
+        } else {
+            Text::OpenFolder
+        }
     }
 
     fn status_text(&self) -> String {
@@ -450,23 +502,34 @@ impl App {
         if !path.is_absolute() {
             return Err(Text::FolderRequired.into());
         }
-        if self.settings.folder != path {
-            self.settings.resume = false;
+        let previous = self.settings.clone();
+        let mut requested = previous.clone();
+        requested.folder = path;
+        requested.mode = if checked(self.window, AS_DRIVE) {
+            MountMode::Drive
+        } else {
+            MountMode::Folder
+        };
+        if let Some(letter) = text(self.window, LETTER).to_string_lossy().chars().next() {
+            requested.letter = letter;
         }
-        self.bound = cloud::binding(&path).ok().flatten().is_some();
-        self.settings.folder = path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let notices = self.notices.clone();
         let running = cancel.clone();
         thread::Builder::new()
             .name("disk-sync".into())
             .spawn(move || {
-                let result = runtime::run_observed(&path, &running, |progress| {
-                    notices.send(Event::Progress(progress))
-                });
+                let result = runtime::run_desktop(
+                    &previous,
+                    requested,
+                    &running,
+                    || notices.send(Event::Connected),
+                    |progress| notices.send(Event::Progress(progress)),
+                );
                 notices.send(Event::Finished(result));
             })?;
         self.cancel = Some(cancel);
+        self.connecting = true;
         self.set_status(Text::Connecting);
         self.refresh_controls();
         Ok(())
@@ -477,10 +540,6 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
             self.set_status(Text::Finishing);
             self.refresh_controls();
-            if !self.quitting {
-                self.settings.resume = false;
-                self.settings.save()?;
-            }
         }
         Ok(())
     }
@@ -563,6 +622,13 @@ impl App {
             SHOW => tray::show(self.window),
             HIDE => tray::hide(self.window, self.tray.added, self.language),
             LANGUAGE => self.change_language()?,
+            AS_DRIVE => self.refresh_controls(),
+            AUTOSTART => {
+                if let Err(error) = runtime::gui_startup(checked(self.window, AUTOSTART)) {
+                    check(self.window, AUTOSTART, runtime::gui_startup_enabled()?);
+                    return Err(error);
+                }
+            }
             RESET_TRAY => {
                 self.tray.added = false;
                 self.refresh_status();
@@ -573,7 +639,7 @@ impl App {
                     &self.status_text(),
                     self.action_label(),
                     self.signed && !self.stopping() && !self.quitting,
-                    self.bound,
+                    self.bound.then(|| self.open_label()),
                 )?;
                 if selected != 0 {
                     post_action(self.window, selected);
@@ -590,7 +656,12 @@ impl App {
                 }
             }
             OPEN if self.bound => {
-                shell_open(self.window, w!("explore"), self.settings.folder.as_os_str())?
+                let path = if matches!(self.open_label(), Text::OpenDrive) {
+                    drive::Drive::path(self.settings.letter)
+                } else {
+                    self.settings.folder.clone()
+                };
+                shell_open(self.window, w!("explore"), path.as_os_str())?
             }
             TOGGLE if self.signed && !self.stopping() && !self.quitting => {
                 if self.cancel.is_some() {
@@ -677,25 +748,33 @@ impl App {
                     }
                     self.layout();
                 }
+                Event::Connected => {
+                    self.settings = Settings::load()?;
+                    self.bound = true;
+                    self.connecting = false;
+                    self.refresh_controls();
+                }
                 Event::Progress(progress) if !self.stopping() => match progress {
                     runtime::Progress::Connecting => self.set_status(Text::Connecting),
-                    runtime::Progress::Syncing => {
-                        let remember = !self.bound || !self.settings.resume;
-                        self.bound = true;
-                        self.set_status(Text::Syncing);
-                        self.refresh_controls();
-                        if remember {
-                            self.settings.resume = true;
-                            self.settings.save()?;
-                        }
-                    }
+                    runtime::Progress::Syncing => self.set_status(Text::Syncing),
                     runtime::Progress::Current => self.set_status(Text::Current),
                     runtime::Progress::Retrying(error) => {
                         self.set_error(Text::Retrying, error.into())
                     }
                 },
                 Event::Finished(result) => {
+                    let paused = self.stopping() && !self.quitting;
                     self.cancel = None;
+                    self.connecting = false;
+                    self.settings = Settings::load()?;
+                    self.bound = cloud::binding(&self.settings.folder)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if paused {
+                        self.settings.resume = false;
+                        self.settings.save()?;
+                    }
                     match result {
                         Ok(()) => self.set_status(Text::Stopped),
                         Err(error) => self.set_error(Text::ConnectFailed, error),
@@ -739,6 +818,9 @@ unsafe extern "system" fn dialog(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn run() -> Result<()> {
+    let startup = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--startup");
     let profile = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
     let mut hash = DefaultHasher::new();
     profile.to_string_lossy().to_uppercase().hash(&mut hash);
@@ -750,6 +832,9 @@ fn run() -> Result<()> {
     let existing = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
     let _mutex = unsafe { OwnedHandle::from_raw_handle(mutex) };
     if existing {
+        if startup {
+            return Ok(());
+        }
         for _ in 0..40 {
             let mut window = ptr::null_mut();
             loop {
@@ -767,6 +852,7 @@ fn run() -> Result<()> {
         }
         return Err(Text::StartingUp.into());
     }
+    drive::cleanup()?;
     let settings = Settings::load()?;
     let window = unsafe {
         SetProcessDPIAware();
@@ -794,8 +880,10 @@ fn run() -> Result<()> {
         SendDlgItemMessageW(window, INPUT, EM_SETLIMITTEXT, 4096, 0);
     }
     app.apply_language();
-    tray::show(window);
-    if app.signed && app.bound && app.settings.resume {
+    if !startup {
+        tray::show(window);
+    }
+    if app.signed && app.settings.resume {
         app.start()?;
     }
     // Если Проводник ещё запускается, повторяем добавление значка по таймеру.

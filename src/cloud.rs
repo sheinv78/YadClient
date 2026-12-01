@@ -1,4 +1,5 @@
 mod explorer;
+pub(crate) use explorer::{installed_registration, present_at};
 
 use crate::disk::{Disk, Identity, Kind, Resource};
 use crate::{Result, i18n::Text, wide};
