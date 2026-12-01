@@ -48,6 +48,20 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                     Some(&b"a document"[..])
                 );
                 fs::remove_file(root.join("renamed.txt"))?;
+                let folder = root.join("Test directory");
+                fs::create_dir(&folder)?;
+                let source = storage.0.join("original.bin");
+                fs::write(&source, &expected)?;
+                let copy = folder.join("copy.bin");
+                fs::copy(&source, &copy)?;
+                assert_eq!(fs::read(&copy)?, expected);
+                assert!(
+                    fs::read_dir(&folder)?
+                        .any(|item| item.is_ok_and(|entry| entry.file_name() == "copy.bin"))
+                );
+                assert!(fs::remove_dir(&folder).is_err());
+                fs::remove_file(copy)?;
+                fs::remove_dir(folder)?;
                 server.state.lock().unwrap().fail_move = true;
                 fs::write(root.join("pending.txt"), b"keep these bytes")?;
             } else {
