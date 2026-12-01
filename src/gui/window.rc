@@ -1,0 +1,24 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+101 DIALOGEX 0, 0, 326, 162
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "YadClient"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "", 1015, 12, 8, 151, 11
+    EDITTEXT        1001, 12, 21, 239, 15, ES_AUTOHSCROLL
+    PUSHBUTTON      "", 1002, 256, 20, 58, 17
+    LTEXT           "", 1013, 170, 6, 43, 11
+    COMBOBOX        1014, 215, 2, 99, 65, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", 1003, 12, 45, 205, 11
+    EDITTEXT        1004, 12, 58, 214, 15, ES_AUTOHSCROLL
+    DEFPUSHBUTTON   "", 1005, 231, 57, 83, 17
+    PUSHBUTTON      "", 1006, 12, 79, 102, 16
+    PUSHBUTTON      "", 1007, 119, 79, 100, 16
+    LTEXT           "", 1008, 12, 103, 302, 10
+    LTEXT           "", 1009, 12, 115, 302, 21, SS_NOPREFIX
+    PUSHBUTTON      "", 1010, 12, 138, 95, 17
+    PUSHBUTTON      "", 1011, 112, 138, 94, 17
+    PUSHBUTTON      "", 1012, 256, 138, 58, 17
+END

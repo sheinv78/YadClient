@@ -1,0 +1,422 @@
+mod fixture;
+
+use super::*;
+use fixture::{FILE, LEAF, Server};
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[test]
+fn disk_lists_pages_and_validates_bytes_and_versions() -> Result<()> {
+    let server = Server::new();
+    let disk = server.disk();
+    assert_eq!(disk.account_id()?, "12345");
+    assert_eq!(disk.revision()?, Some(1));
+    server.state.lock().unwrap().omit_revision = true;
+    assert_eq!(disk.revision()?, None);
+    disk.check_read_access()?;
+    assert_eq!(disk.list(disk::ROOT)?.len(), 3);
+    assert_eq!(server.state.lock().unwrap().pages, [0, 2]);
+    let item = disk.list("disk:/Архив")?.pop().unwrap();
+    assert_eq!(item.path, FILE);
+    let id = item.identity();
+    for ignored in [false, true] {
+        server.state.lock().unwrap().ignore_range = ignored;
+        let mut bytes = vec![0; 301];
+        disk.open_range(&id, item.length()?, 127, 428)?
+            .read_exact(&mut bytes)?;
+        assert_eq!(
+            bytes,
+            server.state.lock().unwrap().files[FILE].as_ref().unwrap()[127..428]
+        );
+    }
+    {
+        let mut state = server.state.lock().unwrap();
+        state.ignore_range = false;
+        state.wrong_range = true;
+    }
+    assert!(disk.open_range(&id, item.length()?, 0, 4096).is_err());
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(FILE)
+        .unwrap()
+        .as_mut()
+        .unwrap()[0] ^= 0xff;
+    assert!(disk.open_range(&id, item.length()?, 0, 4096).is_err());
+    assert_eq!(server.state.lock().unwrap().downloads, 3);
+    Ok(())
+}
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("cf-tests");
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join(format!("{}-{suffix}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = cloud::detach(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_for(timeout: Duration, condition: impl Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for background sync".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn external_read(path: &Path) -> Vec<u8> {
+    let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; $s=[IO.File]::OpenRead($env:YADCLIENT_TEST_FILE); try { $s.CopyTo([Console]::OpenStandardOutput()) } finally { $s.Dispose() }"])
+        .env("YADCLIENT_TEST_FILE", path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn async_disk_writes_finish_before_success_is_reported() -> Result<()> {
+    let server = Server::new();
+    server.state.lock().unwrap().async_writes = true;
+    let scratch = TestRoot::new();
+    let local = scratch.0.join("upload.txt");
+    fs::write(&local, b"example")?;
+    let disk = server.disk();
+    disk.upload_new("disk:/a.txt", fs::File::open(local)?)?;
+    disk.move_new("disk:/a.txt", "disk:/b.txt")?;
+    let meta = disk.resource("disk:/b.txt")?.unwrap();
+    disk.trash(&meta.path, meta.md5.as_deref())?;
+    assert_eq!(server.state.lock().unwrap().completed_operations, 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn windows_opens_cloud_files_on_demand() -> Result<()> {
+    let server = Server::new();
+    let root = TestRoot::new();
+    let store = TestRoot::new();
+    let mut sync = catalog::Sync::open(&root.0, store.0.clone(), "12345")?;
+    let path = root.0.join("Архив").join(LEAF);
+    let folder = cloud::Connection::open(&root.0, server.disk(), "12345")?;
+    sync.cycle(folder.disk())?;
+    assert_eq!(fs::read_dir(&root.0)?.count(), 3);
+    assert_eq!(fs::metadata(&path)?.len(), 700_003);
+    assert!(!fs::metadata(&path)?.permissions().readonly());
+    assert_eq!(external_read(&root.0.join("empty.txt")).len(), 0);
+    assert_eq!(server.state.lock().unwrap().downloads, 0);
+    let bytes = external_read(&path);
+    assert_eq!(
+        &bytes,
+        server.state.lock().unwrap().files[FILE].as_ref().unwrap()
+    );
+    let downloads = server.state.lock().unwrap().downloads;
+    assert!(downloads > 0);
+    assert_eq!(external_read(&path), bytes);
+    assert_eq!(server.state.lock().unwrap().downloads, downloads);
+    drop(folder);
+    assert!(cloud::Connection::open(&root.0, server.disk(), "other-account").is_err());
+    let folder = cloud::Connection::open(&root.0, server.disk(), "12345")?;
+    fs::write(root.0.join("local.txt"), b"keep")?;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.files.remove("disk:/untouched.txt");
+        state
+            .files
+            .insert(FILE.into(), Some(b"second version".to_vec()));
+        state.revision += 1;
+        state.fail_listing = true;
+    }
+    assert!(sync.cycle(folder.disk()).is_err());
+    assert!(root.0.join("untouched.txt").exists());
+    server.state.lock().unwrap().fail_listing = false;
+    sync.cycle(folder.disk())?;
+    assert!(!root.0.join("untouched.txt").exists());
+    assert_eq!(external_read(&path), b"second version");
+    assert_eq!(fs::read(root.0.join("local.txt"))?, b"keep");
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/local.txt"].as_deref(),
+        Some(&b"keep"[..])
+    );
+    drop(folder);
+    cloud::detach(&root.0)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn windows_synchronizes_edits_moves_deletes_offline_writes_and_conflicts() -> Result<()> {
+    let server = Server::new();
+    let root = TestRoot::new();
+    let store = TestRoot::new();
+    let folder = cloud::Connection::open(&root.0, server.disk(), "12345")?;
+    let disk = folder.disk();
+    let mut sync = catalog::Sync::open(&root.0, store.0.clone(), "12345")?;
+    let settle = |s: &mut catalog::Sync| -> Result<()> {
+        for _ in 0..8 {
+            if !s.cycle(disk)? {
+                return Ok(());
+            }
+        }
+        Err("Sync did not settle".into())
+    };
+    settle(&mut sync)?;
+    let dir = root.0.join("Проект");
+    fs::create_dir(&dir)?;
+    let document = dir.join("track.txt");
+    fs::write(&document, b"one")?;
+    settle(&mut sync)?;
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/Проект/track.txt"].as_deref(),
+        Some(&b"one"[..])
+    );
+    let temporary = dir.join("editor.tmp");
+    fs::write(&temporary, b"two")?;
+    journal::rename(&temporary, &document, true)?;
+    server.state.lock().unwrap().fail_move = true;
+    assert!(sync.cycle(disk).is_err());
+    drop(sync);
+    server.state.lock().unwrap().fail_move = false;
+    let mut sync = catalog::Sync::open(&root.0, store.0.clone(), "12345")?;
+    settle(&mut sync)?;
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/Проект/track.txt"].as_deref(),
+        Some(&b"two"[..])
+    );
+    let next = root.0.join("Архив").join("Mixes");
+    fs::rename(&dir, &next)?;
+    settle(&mut sync)?;
+    let old = next.join("track.txt");
+    let new = next.join("final.txt");
+    fs::rename(&old, &new)?;
+    settle(&mut sync)?;
+    let cloud_path = "disk:/Архив/Mixes/final.txt";
+    assert_eq!(
+        server.state.lock().unwrap().files[cloud_path].as_deref(),
+        Some(&b"two"[..])
+    );
+    fs::write(&new, b"local edit")?;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(cloud_path.into(), Some(b"remote edit".to_vec()));
+    settle(&mut sync)?;
+    settle(&mut sync)?;
+    assert_eq!(external_read(&new), b"remote edit");
+    let copied = fs::read_dir(&next)?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|f| f.file_name().to_string_lossy().starts_with("final ("))
+        .expect("conflict copy");
+    assert_eq!(external_read(&copied.path()), b"local edit");
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .any(|v| v.as_deref() == Some(&b"local edit"[..]))
+    );
+    fs::remove_dir_all(&next)?;
+    settle(&mut sync)?;
+    let state = server.state.lock().unwrap();
+    assert!(!state.files.contains_key(cloud_path));
+    assert!(
+        state
+            .trash
+            .iter()
+            .any(|(path, data)| path == cloud_path && data.as_deref() == Some(&b"remote edit"[..]))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn windows_reconciles_offline_deletions_and_remote_additions_after_restart() -> Result<()> {
+    let server = Server::new();
+    let root = TestRoot::new();
+    let store = TestRoot::new();
+    let open = || cloud::Connection::open(&root.0, server.disk(), "12345");
+    let engine = || catalog::Sync::open(&root.0, store.0.clone(), "12345");
+    let connection = open()?;
+    engine()?.cycle(connection.disk())?;
+    drop(connection);
+    fs::remove_dir_all(root.0.join("Архив"))?;
+    fs::remove_file(root.0.join("empty.txt"))?;
+    fs::write(root.0.join("с ноутбука.txt"), b"offline")?;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/Архив/добавлен.txt".into(), Some(b"phone".to_vec()));
+    let connection = open()?;
+    engine()?.cycle(connection.disk())?;
+    assert_eq!(
+        external_read(&root.0.join("Архив").join("добавлен.txt")),
+        b"phone"
+    );
+    let state = server.state.lock().unwrap();
+    assert!(!state.files.contains_key(FILE));
+    assert!(!state.files.contains_key("disk:/empty.txt"));
+    assert_eq!(
+        state.files["disk:/с ноутбука.txt"].as_deref(),
+        Some(&b"offline"[..])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn windows_background_worker_detects_changes_and_uses_a_fresh_journal_after_detach() -> Result<()> {
+    let server = Server::new();
+    let root = TestRoot::new();
+    let storage = TestRoot::new();
+    let start = || {
+        let mount = root.0.clone();
+        let data = storage.0.clone();
+        let disk = server.disk();
+        std::thread::spawn(move || runtime::serve(&mount, false, disk, &data))
+    };
+    let wait = |condition: &dyn Fn() -> bool| wait_for(Duration::from_secs(15), condition);
+    let worker = start();
+    wait(&|| root.0.join(LEAF).exists() || root.0.join("Архив").join(LEAF).exists())?;
+    let local = root.0.join("watch.txt");
+    fs::write(&local, b"created in Explorer")?;
+    wait(&|| {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get("disk:/watch.txt")
+            .and_then(Option::as_deref)
+            == Some(&b"created in Explorer"[..])
+    })?;
+    runtime::stop(&root.0)?;
+    worker.join().unwrap()?;
+    let first = cloud::binding(&root.0)?.unwrap().generation;
+    cloud::detach(&root.0)?;
+    // Сохраняем номер каталога NTFS, очищая только созданные тестом файлы.
+    for entry in fs::read_dir(&root.0)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    let worker = start();
+    wait(&|| local.exists() && root.0.join("untouched.txt").exists())?;
+    assert_ne!(first, cloud::binding(&root.0)?.unwrap().generation);
+    runtime::stop(&root.0)?;
+    worker.join().unwrap()?;
+    assert!(server.state.lock().unwrap().trash.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn windows_checks_remote_revision_and_recovers_when_it_is_missing() -> Result<()> {
+    let server = Server::new();
+    server.state.lock().unwrap().files.clear();
+    let root = TestRoot::new();
+    let storage = TestRoot::new();
+    let mount = root.0.clone();
+    let data = storage.0.clone();
+    let disk = server.disk();
+    let worker = std::thread::spawn(move || runtime::serve(&mount, false, disk, &data));
+    let timeout = Duration::from_secs(35);
+    let result = (|| -> Result<()> {
+        // Между первым и третьим запросами ревизии дерево прочитано ровно один раз.
+        wait_for(timeout, || {
+            server.state.lock().unwrap().revision_checks >= 3
+        })?;
+        {
+            let mut state = server.state.lock().unwrap();
+            assert_eq!(state.pages, [0]);
+            state
+                .files
+                .insert("disk:/phone.txt".into(), Some(b"phone".to_vec()));
+            state.revision += 1;
+        }
+        let file = root.0.join("phone.txt");
+        wait_for(timeout, || file.exists())?;
+        assert_eq!(server.state.lock().unwrap().downloads, 0);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.files.remove("disk:/phone.txt");
+            state.omit_revision = true;
+        }
+        wait_for(timeout, || !file.exists())?;
+        Ok(())
+    })();
+    runtime::stop(&root.0)?;
+    worker.join().unwrap()?;
+    result
+}
+
+#[test]
+#[ignore = "registers a temporary NTFS folder with Windows Cloud Files"]
+fn desktop_worker_reports_sync_and_pauses_cleanly() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let server = Server::new();
+    let root = TestRoot::new();
+    let storage = TestRoot::new();
+    let (sender, receiver) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = cancel.clone();
+    let mount = root.0.clone();
+    let data = storage.0.clone();
+    let disk = server.disk();
+    let worker = std::thread::spawn(move || {
+        runtime::serve_with(&mount, true, disk, &data, &signal, |state| {
+            sender.send(state).unwrap()
+        })
+    });
+    for expected in [
+        runtime::Progress::Connecting,
+        runtime::Progress::Syncing,
+        runtime::Progress::Current,
+    ] {
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(15))?, expected);
+    }
+    cancel.store(true, Ordering::Relaxed);
+    worker.join().unwrap()?;
+    assert!(root.0.join("Архив").join(LEAF).exists());
+    assert!(server.state.lock().unwrap().trash.is_empty());
+    Ok(())
+}

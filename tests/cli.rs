@@ -1,0 +1,49 @@
+use std::{
+    fs, io,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[test]
+fn cli_uses_the_desktop_language_for_help_and_input_errors() -> io::Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let profile =
+        std::env::temp_dir().join(format!("yadclient-cli-{}-{unique}", std::process::id()));
+    let directory = profile.join("YadClient");
+    fs::create_dir_all(&directory)?;
+    for (language, help, usage) in [
+        (
+            "en",
+            "Yandex Disk as a separate Windows folder",
+            "Invalid arguments.",
+        ),
+        (
+            "ru",
+            "Яндекс Диск отдельной папкой в Windows",
+            "Проверьте аргументы команды.",
+        ),
+    ] {
+        fs::write(
+            directory.join("desktop.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "folder": profile, "resume":false, "language":language
+            }))?,
+        )?;
+        let run = |arg| {
+            Command::new(env!("CARGO_BIN_EXE_yadclient"))
+                .env("LOCALAPPDATA", &profile)
+                .arg(arg)
+                .output()
+        };
+        let output = run("--help")?;
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(help));
+        let output = run("unknown")?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(usage));
+    }
+    fs::remove_dir_all(profile)
+}

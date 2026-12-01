@@ -1,0 +1,165 @@
+use crate::settings::Settings;
+use serde::{Deserialize, Serialize};
+use std::{error::Error, fmt};
+use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, SetThreadUILanguage};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Ru,
+    En,
+}
+
+impl Language {
+    pub fn system() -> Self {
+        Self::from_windows_id(unsafe { GetUserDefaultUILanguage() })
+    }
+
+    pub fn apply_to_ui_thread(self) {
+        // Язык системных диалогов выбирается из установленных языковых пакетов Windows.
+        let id = match self {
+            Self::Ru => 0x0419,
+            Self::En => 0x0409,
+        };
+        unsafe {
+            SetThreadUILanguage(id);
+        }
+    }
+
+    fn from_windows_id(id: u16) -> Self {
+        match id & 0x03ff {
+            0x19 => Self::Ru,
+            _ => Self::En,
+        }
+    }
+
+    pub fn preferred() -> Self {
+        Settings::load()
+            .ok()
+            .and_then(|s| s.language)
+            .unwrap_or_else(Self::system)
+    }
+
+    pub fn text(self, message: Text) -> &'static str {
+        let (ru, en) = message.translations();
+        match self {
+            Self::Ru => ru,
+            Self::En => en,
+        }
+    }
+
+    pub fn describe(self, error: &(dyn Error + 'static)) -> String {
+        match error.downcast_ref::<Text>() {
+            Some(message) => self.text(*message).into(),
+            None => error.to_string(),
+        }
+    }
+}
+
+macro_rules! messages {
+    ($($key:ident => ($ru:expr, $en:expr)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub enum Text { $($key),+ }
+
+        impl Text {
+            fn translations(self) -> (&'static str, &'static str) {
+                match self { $(Self::$key => ($ru, $en)),+ }
+            }
+        }
+    };
+}
+
+messages! {
+    Title => ("YadClient — Яндекс Диск", "YadClient — Yandex Disk"),
+    LanguageLabel => ("Язык", "Language"),
+    SystemLanguage => ("Как в Windows", "Windows default"),
+    DefaultFolder => ("Мой Диск", "My Disk"),
+    Folder => ("&Папка в Проводнике", "&Folder in File Explorer"),
+    Browse => ("&Обзор…", "&Browse…"),
+    PickFolder => ("Выберите отдельную папку. Для первого подключения она должна быть пустой.", "Choose a separate folder. It must be empty the first time you connect."),
+    CreateApp => ("Создать приложение…", "Create application…"),
+    Status => ("Состояние", "Status"),
+    OpenApp => ("Открыть YadClient", "Open YadClient"),
+    OpenFolder => ("Открыть папку", "Open folder"),
+    Exit => ("Выход", "Exit"),
+    Pause => ("Пауза", "Pause"),
+    Resume => ("Возобновить", "Resume"),
+    Connect => ("Подключить", "Connect"),
+    ConnectedAccount => ("Аккаунт Яндекса подключён", "Yandex account connected"),
+    SignInAgain => ("Повторить вход", "Sign in again"),
+    ClientId => ("ClientID приложения Яндекса", "Yandex application client ID"),
+    SignIn => ("Войти", "Sign in"),
+    EnterToken => ("Ввести токен", "Enter token"),
+    BrowserCode => ("Код подтверждения из браузера", "Confirmation code from the browser"),
+    Confirm => ("Подтвердить", "Confirm"),
+    StartOver => ("Начать заново", "Start over"),
+    Token => ("OAuth-токен Яндекс Диска", "Yandex Disk OAuth token"),
+    BrowserSignIn => ("Войти через браузер", "Sign in via browser"),
+    Stopped => ("Синхронизация остановлена.", "Sync stopped."),
+    SignInToConnect => ("Войдите в Яндекс, чтобы подключить папку.", "Sign in to Yandex to connect a folder."),
+    Connecting => ("Подключаемся к Яндекс Диску…", "Connecting to Yandex Disk…"),
+    Finishing => ("Завершаем текущую операцию…", "Finishing the current operation…"),
+    GrantAccess => ("Разрешите доступ на странице Яндекса и введите полученный код.", "Allow access in your browser and enter the code from Yandex."),
+    CheckingAccess => ("Проверяем доступ к файлам Яндекс Диска…", "Checking access to your Yandex Disk files…"),
+    FinishingSignIn => ("Завершаем вход…", "Finishing sign-in…"),
+    ChooseAndConnect => ("Выберите папку и нажмите «Подключить».", "Choose a folder and select Connect."),
+    Syncing => ("Синхронизируем файлы…", "Syncing files…"),
+    Current => ("Сверка завершена. Ожидаем изменений.", "Up to date. Waiting for changes."),
+    Retrying => ("Ожидаем повторной попытки.", "Waiting to retry."),
+    SignInFailed => ("Не удалось войти.", "Sign-in failed."),
+    ConnectFailed => ("Не удалось подключить папку.", "Could not connect the folder."),
+    Error => ("Ошибка", "Error"),
+    ActionFailed => ("Не удалось выполнить действие.", "Could not complete the action."),
+    FolderRequired => ("Укажите полный путь к отдельной папке.", "Enter the full path to a separate folder."),
+    SignInRequired => ("Заполните поле входа.", "Fill in the sign-in field."),
+    InvalidClientId => ("Проверьте ClientID приложения Яндекса.", "Check your Yandex application client ID."),
+    EmptyCode => ("Введите код подтверждения.", "Enter the confirmation code."),
+    EmptyToken => ("Введите OAuth-токен.", "Enter the OAuth token."),
+    LoginNeeded => ("Выполните yadclient login, чтобы подключить аккаунт Яндекс Диска.", "Run yadclient login to connect your Yandex Disk account."),
+    FolderBelongsToOtherAccount => ("Эта папка принадлежит другому аккаунту.", "This folder belongs to another account."),
+    FolderBelongsToOtherProvider => ("Эта папка подключена к другому облачному сервису.", "This folder belongs to another provider."),
+    InsideCloudFolder => ("Папка находится внутри уже подключённой облачной папки.", "The folder is inside an existing cloud folder."),
+    DirectoryRequired => ("Выберите папку.", "Choose a directory."),
+    EmptyFolderRequired => ("Для первого подключения выберите пустую папку.", "Choose an empty folder for the first connection."),
+    SeparateFolder => ("Выберите локальную папку вне облачных папок и точек соединения.", "Choose a local folder outside cloud folders and junctions."),
+    AlreadyConnected => ("Для этой папки синхронизация уже запущена.", "Sync is already running for this folder."),
+    NotConnected => ("Папка не подключена.", "The folder is not connected."),
+    StartingUp => ("Предыдущее окно YadClient ещё запускается.", "The existing YadClient window is still starting."),
+    TrayUnavailable => ("Область уведомлений Windows пока недоступна. Закрыть программу можно кнопкой «Выход».", "The Windows notification area is unavailable. Select Exit to close YadClient."),
+    Registration => (
+        "На странице Яндекса выберите «Для доступа к API или отладки». Укажите название и контактную почту.\n\nРазрешения Диска\ncloud_api:disk.read\ncloud_api:disk.write\ncloud_api:disk.info\n\nСкопируйте ClientID созданного приложения в окно YadClient.",
+        "On the Yandex registration page, choose “For API access or debugging”. Enter a name and a contact email.\n\nDisk permissions\ncloud_api:disk.read\ncloud_api:disk.write\ncloud_api:disk.info\n\nCopy the new application's client ID into YadClient."
+    ),
+    Authorize => ("Разрешите доступ в браузере и введите код подтверждения здесь.", "Allow access in your browser and enter the confirmation code here."),
+    ConfirmationCode => ("Код подтверждения", "Confirmation code"),
+    HiddenToken => ("OAuth-токен (ввод скрыт)", "OAuth token (input hidden)"),
+    TokenSaved => ("Аккаунт подключён. Токен сохранён в Диспетчере учётных данных Windows.", "Account connected. Token saved in Windows Credential Manager."),
+    Running => ("Синхронизация запущена", "Provider running"),
+    Pending => ("Ожидающие локальные изменения", "Pending local entries"),
+    Skipped => ("Пропущенные ссылки и недоступные записи", "Skipped links or inaccessible entries"),
+    QueuedUpload => ("В очереди на отправку", "Queued upload"),
+    Yes => ("да", "true"),
+    No => ("нет", "false"),
+    InvalidArguments => ("Проверьте аргументы команды. Справка открывается командой yadclient --help.", "Invalid arguments. Run yadclient --help for usage."),
+    Conflict => ("конфликт", "conflict"),
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(Language::En.text(*self))
+    }
+}
+
+impl Error for Text {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_display_language_selects_russian_or_english() {
+        assert_eq!(Language::from_windows_id(0x0419), Language::Ru);
+        assert_eq!(Language::from_windows_id(0x0809), Language::En);
+        assert_eq!(Language::from_windows_id(0x0407), Language::En);
+    }
+}

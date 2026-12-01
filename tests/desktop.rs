@@ -1,0 +1,298 @@
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, mem, ptr, thread};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Controls::EM_GETPASSWORDCHAR;
+use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
+use windows_sys::core::w;
+
+struct TestProcess(Child);
+impl Drop for TestProcess {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn launch(profile: &Path) -> io::Result<TestProcess> {
+    Command::new(env!("CARGO_BIN_EXE_yadclient-gui"))
+        .env("USERPROFILE", profile)
+        .env("LOCALAPPDATA", profile)
+        // Пустая переменная исключает чтение токена из Диспетчера учётных данных.
+        .env("YADISK_TOKEN", "")
+        .spawn()
+        .map(TestProcess)
+}
+
+fn wait(mut condition: impl FnMut() -> bool, stage: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !condition() {
+        assert!(Instant::now() < deadline, "Timed out: {stage}");
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn find_window(pid: u32) -> HWND {
+    find_window_of_class(pid, w!("#32770"))
+}
+
+fn find_window_of_class(pid: u32, class: *const u16) -> HWND {
+    let mut previous = ptr::null_mut();
+    loop {
+        previous = unsafe { FindWindowExW(ptr::null_mut(), previous, class, ptr::null()) };
+        if previous.is_null() {
+            return previous;
+        }
+        let mut owner = 0;
+        unsafe {
+            GetWindowThreadProcessId(previous, &mut owner);
+        }
+        if pid == owner {
+            return previous;
+        }
+    }
+}
+
+fn field(window: HWND, id: i32) -> String {
+    let mut value = [0; 512];
+    let count = unsafe {
+        SendDlgItemMessageW(
+            window,
+            id,
+            WM_GETTEXT,
+            value.len(),
+            value.as_mut_ptr() as isize,
+        )
+    };
+    String::from_utf16_lossy(&value[..count as usize])
+}
+
+fn select_language(window: HWND, index: usize) {
+    unsafe {
+        SendDlgItemMessageW(window, 1014, CB_SETCURSEL, index, 0);
+        SendMessageW(
+            window,
+            WM_COMMAND,
+            ((CBN_SELCHANGE as usize) << 16) | 1014,
+            GetDlgItem(window, 1014) as isize,
+        );
+    }
+}
+
+fn title(window: HWND) -> String {
+    let mut buffer = [0; 128];
+    let length = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..length as usize])
+}
+
+#[test]
+#[ignore = "opens a temporary Windows dialog and registers a notification icon"]
+fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("gui-tests");
+    fs::create_dir_all(&parent)?;
+    let profile = parent.join(format!("{}-{unique}", std::process::id()));
+    fs::create_dir(&profile)?;
+    let config = profile.join("YadClient");
+    fs::create_dir(&config)?;
+    let folder = profile.join("Мой Диск");
+    // У старых профилей поле языка отсутствует. Выбранная папка должна сохраниться.
+    fs::write(
+        config.join("desktop.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "folder": folder, "resume": false
+        }))?,
+    )?;
+    let mut first = launch(&profile)?;
+    let pid = first.0.id();
+    let mut window = ptr::null_mut();
+    wait(
+        || {
+            window = find_window(pid);
+            !window.is_null() && unsafe { IsWindowVisible(window) } != 0
+        },
+        "initial dialog",
+    );
+    assert_eq!(field(window, 1001), folder.to_string_lossy());
+    assert_eq!(
+        unsafe { SendDlgItemMessageW(window, 1014, CB_GETCURSEL, 0, 0) },
+        0
+    );
+    select_language(window, 1);
+    wait(
+        || title(window) == "YadClient — Яндекс Диск",
+        "Russian title",
+    );
+    assert_eq!(field(window, 1003), "ClientID приложения Яндекса");
+    assert!(!folder.exists());
+    unsafe {
+        SendDlgItemMessageW(window, 1004, WM_SETTEXT, 0, w!("sample-client-id") as isize);
+    }
+    select_language(window, 2);
+    wait(
+        || field(window, 1003) == "Yandex application client ID",
+        "English sign-in form",
+    );
+    assert_eq!(title(window), "YadClient — Yandex Disk");
+    assert_eq!(field(window, 1001), folder.to_string_lossy());
+    assert_eq!(field(window, 1004), "sample-client-id");
+    assert_eq!(
+        field(window, 1009),
+        "Sign in to Yandex to connect a folder."
+    );
+    assert_eq!(field(window, 1012), "Exit");
+    let mut identifier: NOTIFYICONIDENTIFIER = unsafe { mem::zeroed() };
+    identifier.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+    identifier.hWnd = window;
+    identifier.uID = 1;
+    let mut area: RECT = unsafe { mem::zeroed() };
+    wait(
+        || unsafe { Shell_NotifyIconGetRect(&identifier, &mut area) } >= 0,
+        "registered tray icon",
+    );
+    unsafe {
+        SendDlgItemMessageW(window, 1007, BM_CLICK, 0, 0);
+    }
+    wait(
+        || field(window, 1003) == "Yandex Disk OAuth token",
+        "English token form",
+    );
+    select_language(window, 1);
+    wait(
+        || field(window, 1003).contains("OAuth-токен"),
+        "Russian token form",
+    );
+    assert_ne!(
+        unsafe { SendDlgItemMessageW(window, 1004, EM_GETPASSWORDCHAR, 0, 0) },
+        0
+    );
+    unsafe {
+        SendDlgItemMessageW(window, 1007, BM_CLICK, 0, 0);
+    }
+    wait(
+        || field(window, 1003).starts_with("ClientID"),
+        "browser form",
+    );
+    select_language(window, 2);
+    wait(
+        || title(window) == "YadClient — Yandex Disk",
+        "English before hiding",
+    );
+    unsafe {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+    }
+    wait(|| unsafe { IsWindowVisible(window) } == 0, "close to tray");
+    let mut second = launch(&profile)?;
+    wait(
+        || second.0.try_wait().unwrap().is_some_and(|s| s.success()),
+        "second instance returned",
+    );
+    wait(
+        || unsafe { IsWindowVisible(window) } != 0,
+        "existing window restored",
+    );
+    unsafe {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+    }
+    wait(|| unsafe { IsWindowVisible(window) } == 0, "hide again");
+    let thread_id = unsafe { GetWindowThreadProcessId(window, ptr::null_mut()) };
+    unsafe {
+        PostMessageW(window, WM_APP + 2, 0, ((1 << 16) | WM_CONTEXTMENU) as isize);
+    }
+    wait(
+        || {
+            let mut info: GUITHREADINFO = unsafe { mem::zeroed() };
+            info.cbSize = size_of::<GUITHREADINFO>() as u32;
+            (unsafe { GetGUIThreadInfo(thread_id, &mut info) }) != 0 && info.hwndMenuOwner == window
+        },
+        "tray context menu",
+    );
+    let popup = find_window_of_class(pid, w!("#32768"));
+    assert!(!popup.is_null());
+    let menu = unsafe { SendMessageW(popup, MN_GETHMENU, 0, 0) } as HMENU;
+    for (command, expected) in [
+        (1021, "Open YadClient"),
+        (1011, "Open folder"),
+        (1012, "Exit"),
+    ] {
+        let mut label = [0; 128];
+        let length = unsafe {
+            GetMenuStringW(
+                menu,
+                command,
+                label.as_mut_ptr(),
+                label.len() as i32,
+                MF_BYCOMMAND,
+            )
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&label[..length as usize]),
+            expected
+        );
+    }
+    unsafe {
+        SendMessageW(window, WM_CANCELMODE, 0, 0);
+    }
+    unsafe {
+        PostMessageW(window, WM_APP + 2, 0, ((1 << 16) | NIN_SELECT) as isize);
+    }
+    wait(
+        || unsafe { IsWindowVisible(window) } != 0,
+        "tray activation",
+    );
+    unsafe {
+        SendDlgItemMessageW(window, 1012, BM_CLICK, 0, 0);
+    }
+    wait(
+        || first.0.try_wait().unwrap().is_some_and(|s| s.success()),
+        "exit",
+    );
+    assert!(find_window(pid).is_null());
+    assert!(unsafe { Shell_NotifyIconGetRect(&identifier, &mut area) } < 0);
+    let mut restarted = launch(&profile)?;
+    let mut restored = ptr::null_mut();
+    wait(
+        || {
+            restored = find_window(restarted.0.id());
+            !restored.is_null() && unsafe { IsWindowVisible(restored) } != 0
+        },
+        "restarted dialog",
+    );
+    assert_eq!(title(restored), "YadClient — Yandex Disk");
+    assert_eq!(field(restored, 1001), folder.to_string_lossy());
+    assert_eq!(
+        unsafe { SendDlgItemMessageW(restored, 1014, CB_GETCURSEL, 0, 0) },
+        2
+    );
+    select_language(restored, 0);
+    wait(
+        || {
+            let contents = fs::read(config.join("desktop.json")).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&contents).unwrap();
+            saved["language"].is_null()
+        },
+        "restore Windows language",
+    );
+    unsafe {
+        SendDlgItemMessageW(restored, 1012, BM_CLICK, 0, 0);
+    }
+    wait(
+        || restarted.0.try_wait().unwrap().is_some_and(|s| s.success()),
+        "restarted process exited",
+    );
+    assert_eq!(
+        fs::canonicalize(&profile)?.parent(),
+        Some(fs::canonicalize(&parent)?.as_path())
+    );
+    fs::remove_dir_all(&profile)?;
+    Ok(())
+}

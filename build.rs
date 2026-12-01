@@ -1,0 +1,66 @@
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/gui/window.rc");
+    println!("cargo:rerun-if-changed=src/gui/window.manifest");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("window.res");
+    let sdk = env::var_os("WindowsSdkDir").map(PathBuf::from).or_else(|| {
+        env::var_os("ProgramFiles(x86)").map(|path| PathBuf::from(path).join("Windows Kits/10"))
+    });
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "x64",
+    };
+    let mut compilers = Vec::new();
+    if let Some(sdk) = sdk
+        && let Ok(versions) = fs::read_dir(sdk.join("Include"))
+    {
+        for version in versions.flatten() {
+            let compiler = sdk
+                .join("bin")
+                .join(version.file_name())
+                .join(arch)
+                .join("rc.exe");
+            let include = version.path();
+            if compiler.is_file() && include.join("um/windows.h").is_file() {
+                compilers.push((compiler, include));
+            }
+        }
+    }
+    compilers.sort();
+    let mut command = match compilers.pop() {
+        Some((compiler, include)) => {
+            let mut command = Command::new(compiler);
+            command
+                .arg("/i")
+                .arg(include.join("um"))
+                .arg("/i")
+                .arg(include.join("shared"));
+            command
+        }
+        None => Command::new("rc.exe"),
+    };
+    let status = command
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&output)
+        .arg("src/gui/window.rc")
+        .status()
+        .expect("Windows SDK resource compiler is required");
+    assert!(status.success(), "Windows SDK resource compilation failed");
+    println!(
+        "cargo:rustc-link-arg-bin=yadclient-gui={}",
+        output.display()
+    );
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=yadclient-gui=/MANIFEST:EMBED");
+        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("src/gui/window.manifest");
+        println!(
+            "cargo:rustc-link-arg-bin=yadclient-gui=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+    }
+}
