@@ -204,12 +204,18 @@ fn respond(
         }
         "/v1/disk/resources/move" => {
             assert_eq!(method, "POST");
-            assert_eq!(pairs["overwrite"], "false");
+            let replace = pairs["overwrite"] == "true";
+            if replace {
+                assert!(
+                    state.files.contains_key(path),
+                    "Unexpected overwrite of a new name"
+                );
+            }
             if state.fail_move {
                 return send(stream, "503 Unavailable", "", b"");
             }
             let from = pairs["from"].as_ref();
-            if state.files.contains_key(path) {
+            if state.files.contains_key(path) && !replace {
                 return send(stream, "409 Conflict", "", b"");
             }
             if !state.files.contains_key(from) {

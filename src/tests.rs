@@ -60,6 +60,10 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                         .any(|item| item.is_ok_and(|entry| entry.file_name() == "copy.bin"))
                 );
                 assert!(fs::remove_dir(&folder).is_err());
+                let temporary = folder.join("save.tmp");
+                fs::write(&temporary, b"saved document")?;
+                fs::rename(temporary, &copy)?;
+                assert_eq!(fs::read(&copy)?, b"saved document");
                 fs::remove_file(copy)?;
                 fs::remove_dir(folder)?;
                 server.state.lock().unwrap().fail_move = true;

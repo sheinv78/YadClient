@@ -253,6 +253,13 @@ impl Volume {
                 return Err(STATUS_ACCESS_DENIED);
             }
             other.publish(self).map_err(status)?;
+            let current = self.disk.resource(&target).map_err(status)?;
+            if other.deleted
+                || current.as_ref().and_then(|item| item.md5.as_ref())
+                    != other.resource.md5.as_ref()
+            {
+                return Err(STATUS_FILE_INVALID);
+            }
         }
         let affected: Vec<_> = ns
             .nodes
@@ -269,7 +276,15 @@ impl Volume {
         }
         let from = node.lock().unwrap().resource.path.clone();
         if from != target {
-            self.disk.rename(&from, &target, replace).map_err(status)?;
+            // Windows может разрешить замену даже для свободного имени. В этом случае
+            // защищаем файл, который успели создать в облаке после чтения каталога.
+            let replace_existing = replace
+                && previous
+                    .as_ref()
+                    .is_some_and(|other| !Arc::ptr_eq(other, node));
+            self.disk
+                .rename(&from, &target, replace_existing)
+                .map_err(status)?;
         }
         if let Some(other) = previous
             && !Arc::ptr_eq(&other, node)
