@@ -93,7 +93,7 @@ $sentinel = Join-Path $folder 'local-file.txt'
 $config = @{folder=$folder; resume=$false} | ConvertTo-Json
 [IO.File]::WriteAllText($settings, $config)
 [IO.File]::WriteAllText($sentinel, 'local data')
-$previous = Join-Path $scratch 'previous.msi'
+$previous = Join-Path $output 'verified-previous.msi'
 
 Push-Location $root
 try {

@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Package,
     [Parameter(Mandatory)][string]$Log,
-    [Parameter(Mandatory)][bool]$Launch
+    [Parameter(Mandatory)][bool]$Launch,
+    [int]$ReplacingProcessId = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,12 @@ public static Button[] Buttons(int process, string processName) {
 }
 '@
 $expectedGui = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Programs', 'YadClient', 'yadclient-gui.exe')
-if ((Test-Path -LiteralPath $expectedGui) -or (Get-Process yadclient-gui -ErrorAction SilentlyContinue)) {
+$previous = @(Get-Process yadclient-gui -ErrorAction SilentlyContinue)
+if ($ReplacingProcessId) {
+    if (!$Launch -or $previous.Count -ne 1 -or $previous[0].Id -ne $ReplacingProcessId -or $previous[0].Path -ne $expectedGui) {
+        throw 'Expected one running desktop client from the previous test installation.'
+    }
+} elseif ((Test-Path -LiteralPath $expectedGui) -or $previous.Count) {
     throw 'Interactive setup must be tested in a clean Windows profile.'
 }
 $bundle = [IO.Path]::GetExtension($Package) -ieq '.exe'
@@ -156,6 +162,9 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($Launch -and ($apps.Count -ne 1 -or $apps[0].MainWindowTitle -notlike 'YadClient — *')) {
         throw 'Setup did not open the desktop window.'
+    }
+    if ($ReplacingProcessId -and $apps[0].Id -eq $ReplacingProcessId) {
+        throw 'The old desktop client still owns the installed executable.'
     }
 } finally {
     if (!$interactive.HasExited) { $interactive.Kill(); $interactive.WaitForExit() }

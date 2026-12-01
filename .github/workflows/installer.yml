@@ -42,8 +42,13 @@ jobs:
           ./installer/verify-ui.ps1 -Package $english.FullName -Log (Join-Path $PWD 'target/installer/bundle-smoke-en.log') -Launch $false
           $p = Start-Process $english.FullName -ArgumentList '/uninstall','/quiet','/norestart' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "English bundle uninstall failed: $($p.ExitCode)" }
+          $previous = (Resolve-Path 'target/installer/verified-previous.msi').Path
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$previous`" /qn /norestart" -WindowStyle Hidden -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Previous MSI installation failed: $($p.ExitCode)" }
+          $client = Start-Process "$env:LOCALAPPDATA/Programs/YadClient/yadclient-gui.exe" -PassThru -WindowStyle Hidden
+          if (!$client.WaitForInputIdle(15000)) { throw 'Previous desktop did not start.' }
           $log = Join-Path $PWD 'target/installer/bundle-smoke.log'
-          ./installer/verify-ui.ps1 -Package $setup.FullName -Log $log -Launch $true
+          ./installer/verify-ui.ps1 -Package $setup.FullName -Log $log -Launch $true -ReplacingProcessId $client.Id
           try {
             $env:WINFSP_SDK = (Resolve-Path 'target/winfsp-sdk/DYNAMIC').Path
             cargo test --locked
