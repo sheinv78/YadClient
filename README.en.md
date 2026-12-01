@@ -6,7 +6,7 @@ YadClient mounts Yandex Disk as a drive letter in Windows Explorer. Open cloud f
 
 ## Installation
 
-1. Run `YadClient-0.3.0-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.0/YadClient-0.3.0-x64-en-US.exe)
+1. Run `YadClient-0.3.1-x64-en-US.exe`. The offline installer includes YadClient and the signed WinFsp installer. Windows may request administrator permission to install the driver the first time. A compatible Disk-O driver can serve the drive when already installed. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.3.1/YadClient-0.3.1-x64-en-US.exe)
 2. Select **Launch** on the final screen, then **Sign in with Yandex**. Approve access in the browser. The release includes the application ClientID and saves the token in Windows Credential Manager.
 3. Choose a free drive letter and select **Connect**. Enable **Start when I sign in to Windows** to reconnect on logon.
 
@@ -18,7 +18,7 @@ The aim is an always-available cloud drive with a small memory and disk footprin
 
 ### Tray memory usage
 
-| Metric | YadClient 0.3.0 | Yandex Disk 4.30.3.5933 |
+| Metric | YadClient 0.3.1 | Yandex Disk 4.30.3.5933 |
 |---|---:|---:|
 | Private working set | 4.4 MiB | 16.0 MiB |
 | Private committed memory (Private Bytes) | 5.6 MiB | 83.0 MiB |

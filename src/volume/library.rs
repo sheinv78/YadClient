@@ -1,6 +1,6 @@
 use crate::{Result, journal, wide};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,6 +46,67 @@ fn verified(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+struct MsiHandle(u32);
+impl Drop for MsiHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::ApplicationInstallationAndServicing::MsiCloseHandle(self.0);
+        }
+    }
+}
+
+fn msi_result(code: u32) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+// Читаем архив из неизменённого пакета WinFsp как данные. Установочные действия не выполняются.
+fn extract_library(package: &Path, stage: &Path) -> Result<PathBuf> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::*;
+    const MEMBER: &str = "FILE.winfsp_x64.dll.x64";
+    let mut db = MsiHandle(0);
+    let mut view = MsiHandle(0);
+    let mut row = MsiHandle(0);
+    let query = wide("SELECT `Data` FROM `_Streams` WHERE `Name`='WinFsp.cab'");
+    unsafe {
+        msi_result(MsiOpenDatabaseW(
+            wide(package).as_ptr(),
+            std::ptr::null(),
+            &mut db.0,
+        ))?;
+        msi_result(MsiDatabaseOpenViewW(db.0, query.as_ptr(), &mut view.0))?;
+        msi_result(MsiViewExecute(view.0, 0))?;
+        msi_result(MsiViewFetch(view.0, &mut row.0))?;
+    }
+    let cabinet = stage.join("runtime.cab");
+    let mut file = File::create_new(&cabinet)?;
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let mut size = buffer.len() as u32;
+        msi_result(unsafe { MsiRecordReadStream(row.0, 1, buffer.as_mut_ptr(), &mut size) })?;
+        if size == 0 {
+            break;
+        }
+        file.write_all(&buffer[..size as usize])?;
+    }
+    drop(file);
+    let expand = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows directory")?)
+        .join("System32/expand.exe");
+    let output = Command::new(expand)
+        .arg(&cabinet)
+        .arg(format!("-F:{MEMBER}"))
+        .arg(stage)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("Cannot extract WinFsp library: {}", output.status).into());
+    }
+    Ok(stage.join(MEMBER))
+}
+
 fn prepare(cache: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(cache)?;
     let stage = cache.join(journal::unique_id()?);
@@ -60,22 +121,7 @@ fn prepare(cache: &Path, dest: &Path) -> Result<()> {
             system
         } else {
             let msi = std::env::current_exe()?.with_file_name("WinFsp.msi");
-            let installer =
-                PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing Windows directory")?)
-                    .join("System32/msiexec.exe");
-            let mut target = std::ffi::OsString::from("TARGETDIR=");
-            target.push(&stage);
-            let result = Command::new(installer)
-                .args(["/a"])
-                .arg(msi)
-                .args(["/qn", "/norestart"])
-                .arg(target)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()?;
-            if !result.success() {
-                return Err(format!("Cannot extract bundled WinFsp: {result}").into());
-            }
-            stage.join("DYNAMIC/SxS/DYNAMIC/bin").join(DLL)
+            extract_library(&msi, &stage)?
         };
         let temp = stage.join(DLL);
         fs::copy(&source, &temp)?;
@@ -111,4 +157,22 @@ pub(super) fn load() -> Result<()> {
     }
     *loaded = true;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the original WinFsp package in YADCLIENT_TEST_MSI"]
+    fn bundled_dll_is_extracted_in_a_path_with_spaces() -> Result<()> {
+        let package = std::env::var_os("YADCLIENT_TEST_MSI").ok_or("Missing test package")?;
+        let stage =
+            std::env::temp_dir().join(format!("YadClient runtime {}", journal::unique_id()?));
+        fs::create_dir(&stage)?;
+        let result = extract_library(Path::new(&package), &stage).and_then(|path| verified(&path));
+        let result = result.map(drop);
+        fs::remove_dir_all(&stage)?;
+        result
+    }
 }

@@ -45,6 +45,9 @@ jobs:
             $env:WINFSP_SDK = (Resolve-Path 'target/winfsp-sdk/DYNAMIC').Path
             cargo test --locked
             if ($LASTEXITCODE) { throw 'Tests failed.' }
+            $env:YADCLIENT_TEST_MSI = (Resolve-Path 'target/winfsp-2.2.26323.msi').Path
+            cargo test --locked --lib bundled_dll_is_extracted_in_a_path_with_spaces -- --ignored
+            if ($LASTEXITCODE) { throw 'Bundled DLL extraction failed.' }
             cargo test --locked --lib winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads -- --ignored --nocapture
             if ($LASTEXITCODE) { throw 'WinFsp drive test failed.' }
           } finally {

@@ -79,6 +79,11 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
         })();
         let _ = quit.send(());
         let ended = worker.join().unwrap();
+        if check.is_err()
+            && let Err(error) = &ended
+        {
+            eprintln!("Volume worker failed: {error}");
+        }
         check?;
         if pass == 0 {
             assert!(ended.is_err());
