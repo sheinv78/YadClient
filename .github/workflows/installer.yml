@@ -28,6 +28,13 @@ jobs:
           $packages = @(Get-ChildItem target/installer -Filter 'YadClient-*-x64.msi' -File)
           if ($packages.Count -ne 1) { throw 'Expected one installer.' }
           ./installer/verify.ps1 -Msi $packages[0].FullName
+      - name: Save Windows Installer diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-logs
+          path: target/installer/smoke/*/*.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi

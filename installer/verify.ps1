@@ -13,17 +13,37 @@ $local = [Environment]::GetFolderPath('LocalApplicationData')
 $data = Join-Path $local 'YadClient'
 $installed = Join-Path $local 'Programs/YadClient'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'YadClient.lnk'
-$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$upgradeCode = '{B46BBDA0-C4D4-4261-8DE2-AEA03166750E}'
+
+Add-Type -Namespace YadClientTest -Name Installer -MemberDefinition @'
+[DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern uint MsiEnumRelatedProductsW(string upgradeCode, uint reserved, uint index,
+    System.Text.StringBuilder productCode);
+[DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern uint MsiGetProductInfoExW(string productCode, string userSid, uint context,
+    string property, System.Text.StringBuilder value, ref uint length);
+'@
 
 function Get-Registration {
-    Get-ItemProperty -Path "$uninstallKey\*" -ErrorAction SilentlyContinue |
-        Where-Object DisplayName -eq 'YadClient'
+    for ($index = 0; ; $index++) {
+        $code = [Text.StringBuilder]::new(39)
+        $result = [YadClientTest.Installer]::MsiEnumRelatedProductsW($upgradeCode, 0, $index, $code)
+        if ($result -eq 259) { break }
+        if ($result -ne 0) { throw "Cannot enumerate installed products: $result" }
+        $value = [Text.StringBuilder]::new(32)
+        [uint32]$length = $value.Capacity
+        # Контекст USERUNMANAGED проверяет установку именно для текущего пользователя.
+        $result = [YadClientTest.Installer]::MsiGetProductInfoExW(
+            $code.ToString(), [NullString]::Value, 2, 'VersionString', $value, [ref]$length)
+        if ($result -ne 0) { throw "Cannot read the per-user installation for $code (error $result)." }
+        [pscustomobject]@{ProductCode=$code.ToString(); DisplayVersion=$value.ToString()}
+    }
 }
 
 function Assert-Version([string]$Expected) {
     $entries = @(Get-Registration)
     if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $Expected) {
-        throw "Expected one installed copy of YadClient $Expected."
+        throw "Expected one installed copy of YadClient $Expected. Found $($entries.Count): $($entries.DisplayVersion -join ', ')."
     }
 }
 
@@ -63,12 +83,12 @@ Push-Location $root
 try {
     dotnet wix msi validate $package
     if ($LASTEXITCODE -ne 0) { throw 'MSI validation failed.' }
-    dotnet wix build -arch x64 -d ProductVersion=0.0.0 -b "Binaries=$binaries" `
+    dotnet wix build -arch x64 -d ProductVersion=0.0.1 -b "Binaries=$binaries" `
         -pdbtype none -o $previous installer/Package.wxs
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the upgrade test fixture.' }
 
     Invoke-Installer i $previous install
-    Assert-Version '0.0.0'
+    Assert-Version '0.0.1'
     Invoke-Installer i $package upgrade
     Assert-Version $version
     Invoke-Installer i $previous downgrade @(1603, 1638)
@@ -92,10 +112,10 @@ try {
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
         do {
             $app.Refresh()
-            if ($app.HasExited -or $app.MainWindowTitle -like 'YadClient*') { break }
+            if ($app.HasExited -or $app.MainWindowTitle -like 'YadClient — *') { break }
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
-        if ($app.HasExited -or $app.MainWindowTitle -notlike 'YadClient*' -or !$app.WaitForInputIdle(5000)) {
+        if ($app.HasExited -or $app.MainWindowTitle -notlike 'YadClient — *' -or !$app.WaitForInputIdle(5000)) {
             throw 'The installed desktop client did not open its window.'
         }
     } finally {
@@ -116,7 +136,7 @@ try {
     }
 } finally {
     Pop-Location
-    foreach ($entry in @(Get-Registration)) { Invoke-Installer x $entry.PSChildName cleanup }
+    foreach ($entry in @(Get-Registration)) { Invoke-Installer x $entry.ProductCode cleanup }
     if (Test-Path -LiteralPath $settings) { Remove-Item -LiteralPath $settings }
     if ((Test-Path -LiteralPath $data) -and !(Get-ChildItem -LiteralPath $data -Force)) {
         [IO.Directory]::Delete($data)
