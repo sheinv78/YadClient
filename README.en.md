@@ -22,7 +22,7 @@ The aim is an always-available cloud drive with a small memory and disk footprin
 |---|---:|---:|
 | Private working set | 4.4 MiB | 16.0 MiB |
 | Private committed memory (Private Bytes) | 5.6 MiB | 83.0 MiB |
-| Total working set including shared Windows pages | 72.2 MiB | 73.7–73.8 MiB |
+| Total working set including shared Windows pages | 75.4 MiB | 73.7–73.8 MiB |
 
 Measurements were taken on the same Windows 11 PC in separate runs. YadClient figures are medians of 13 samples with the drive connected after a file upload. Yandex Disk figures include its crashpad_handler child. Other applications can share the same resident Windows pages.
 
