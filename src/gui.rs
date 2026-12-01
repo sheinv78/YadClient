@@ -195,7 +195,7 @@ struct App {
 }
 
 impl App {
-    fn new(window: HWND, settings: Settings) -> Self {
+    fn new(window: HWND, settings: Settings) -> Result<Self> {
         let (sender, events) = mpsc::channel();
         let signed = credentials::read().is_ok_and(|token| !token.is_empty());
         let bound = cloud::binding(&settings.folder).ok().flatten().is_some();
@@ -205,9 +205,9 @@ impl App {
             Text::SignInToConnect
         };
         let language = settings.language.unwrap_or_else(Language::system);
-        Self {
+        Ok(Self {
             window,
-            tray: tray::Tray::new(window),
+            tray: tray::Tray::new(window)?,
             settings,
             notices: Notifications {
                 window: window as usize,
@@ -225,7 +225,7 @@ impl App {
             language,
             status,
             detail: None,
-        }
+        })
     }
 
     fn stopping(&self) -> bool {
@@ -788,7 +788,7 @@ fn run() -> Result<()> {
     if unsafe { SetPropW(window, instance_name.as_ptr(), mutex) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let mut app = App::new(window, settings);
+    let mut app = App::new(window, settings)?;
     label(window, FOLDER, &app.settings.folder);
     unsafe {
         SendDlgItemMessageW(window, INPUT, EM_SETLIMITTEXT, 4096, 0);

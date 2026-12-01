@@ -1,6 +1,7 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/yadclient.ico");
     println!("cargo:rerun-if-changed=src/gui/window.rc");
     println!("cargo:rerun-if-changed=src/gui/window.manifest");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
@@ -54,10 +55,7 @@ fn main() {
         .status()
         .expect("Windows SDK resource compiler is required");
     assert!(status.success(), "Windows SDK resource compilation failed");
-    println!(
-        "cargo:rustc-link-arg-bin=yadclient-gui={}",
-        output.display()
-    );
+    println!("cargo:rustc-link-arg-bins={}", output.display());
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=yadclient-gui=/MANIFEST:EMBED");
         let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())

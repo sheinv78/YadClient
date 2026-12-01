@@ -95,6 +95,21 @@ fn title(window: HWND) -> String {
 }
 
 #[test]
+fn explorer_can_extract_the_icon_from_both_executables() {
+    for executable in [
+        env!("CARGO_BIN_EXE_yadclient"),
+        env!("CARGO_BIN_EXE_yadclient-gui"),
+    ] {
+        let path: Vec<u16> = executable.encode_utf16().chain([0]).collect();
+        let mut icon = ptr::null_mut();
+        let count = unsafe { ExtractIconExW(path.as_ptr(), 0, ptr::null_mut(), &mut icon, 1) };
+        assert_eq!(count, 1, "{executable}");
+        assert!(!icon.is_null());
+        unsafe { DestroyIcon(icon) };
+    }
+}
+
+#[test]
 #[ignore = "opens a temporary Windows dialog and registers a notification icon"]
 fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
     let unique = SystemTime::now()
@@ -127,6 +142,12 @@ fn desktop_sign_in_controls_tray_and_single_instance_work() -> io::Result<()> {
         },
         "initial dialog",
     );
+    for size in [ICON_SMALL, ICON_BIG] {
+        assert_ne!(
+            unsafe { SendMessageW(window, WM_GETICON, size as usize, 0) },
+            0
+        );
+    }
     assert_eq!(field(window, 1001), folder.to_string_lossy());
     assert_eq!(
         unsafe { SendDlgItemMessageW(window, 1014, CB_GETCURSEL, 0, 0) },

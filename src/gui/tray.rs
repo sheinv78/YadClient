@@ -6,42 +6,49 @@ use crate::{
 };
 use std::{io, mem, ptr};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::w;
 
+const APP_ICON: *const u16 = 102usize as *const u16;
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
-    owns_icon: bool,
     pub added: bool,
 }
 
 impl Tray {
-    pub fn new(window: HWND) -> Self {
-        let mut stock: SHSTOCKICONINFO = unsafe { mem::zeroed() };
-        stock.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-        let owns_icon =
-            unsafe { SHGetStockIconInfo(SIID_DRIVENET, SHGSI_ICON | SHGSI_SMALLICON, &mut stock) }
-                >= 0;
-        let icon = if owns_icon {
-            stock.hIcon
-        } else {
-            unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+    pub fn new(window: HWND) -> io::Result<Self> {
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        let large_icon = unsafe { LoadIconW(instance, APP_ICON) };
+        if large_icon.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let small_icon = unsafe {
+            LoadImageW(
+                instance,
+                APP_ICON,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
         };
+        if small_icon.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         let mut data: NOTIFYICONDATAW = unsafe { mem::zeroed() };
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = window;
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-        data.hIcon = icon;
+        data.hIcon = small_icon;
         data.uCallbackMessage = TRAY_CALLBACK;
         unsafe {
-            SendMessageW(window, WM_SETICON, ICON_SMALL as usize, icon as isize);
+            SendMessageW(window, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
+            SendMessageW(window, WM_SETICON, ICON_BIG as usize, large_icon as isize);
         }
-        Self {
-            data,
-            owns_icon,
-            added: false,
-        }
+        Ok(Self { data, added: false })
     }
 
     pub fn update(&mut self, status: &str) {
@@ -120,9 +127,8 @@ impl Drop for Tray {
             if self.added {
                 Shell_NotifyIconW(NIM_DELETE, &self.data);
             }
-            if self.owns_icon {
-                DestroyIcon(self.data.hIcon);
-            }
+            SendMessageW(self.data.hWnd, WM_SETICON, ICON_SMALL as usize, 0);
+            DestroyIcon(self.data.hIcon);
         }
     }
 }
