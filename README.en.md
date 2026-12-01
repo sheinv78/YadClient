@@ -20,15 +20,17 @@ The first read fetches up to 512 KiB. For sequential reads, YadClient combines a
 
 ### Tray memory usage
 
-| Metric | YadClient 0.3.1 | Yandex Disk 4.30.3.5933 |
+| Metric | YadClient 0.3.2 | Yandex Disk 4.30.3.5933 |
 |---|---:|---:|
 | Private working set | 4.4 MiB | 16.0 MiB |
 | Private committed memory (Private Bytes) | 5.6 MiB | 83.0 MiB |
-| Total working set including shared Windows pages | 75.4 MiB | 73.7–73.8 MiB |
+| Total working set including shared Windows pages | 70.1 MiB | 73.7–73.8 MiB |
 
 Measurements were taken on the same Windows 11 PC in separate runs. YadClient figures are medians of 13 samples with the drive connected after a file upload. Yandex Disk figures include its crashpad_handler child. Other applications can share the same resident Windows pages.
 
 ## File transfers
+
+On the same PC, reading a 512 KiB file through the mounted drive took 1.67 s on the first open after upload and 7–10 ms on repeat opens. An 8 MiB file took 8.17 s and 19 ms respectively. The measurement includes opening the file, reading all bytes and checking its contents. First-read times depend on the connection to Yandex.
 
 Closing a file queues its contents for upload. YadClient verifies the checksum before retiring the local copy. Failed transfers are retried. Pending files survive a restart and are stored by account under `%LOCALAPPDATA%\YadClient\uploads`. If another device changes the cloud version, the client saves its edits as a separate copy. Opening a cloud-only file requires an internet connection to Yandex. Deleting a cloud file moves it to the Yandex Disk Trash.
 
