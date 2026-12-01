@@ -68,7 +68,7 @@ pub enum Kind {
     File,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Resource {
     #[serde(rename = "type")]
     pub kind: Kind,
@@ -81,7 +81,7 @@ pub struct Resource {
     pub md5: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Identity {
     pub path: String,
     pub version: String,

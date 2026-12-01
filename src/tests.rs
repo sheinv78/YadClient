@@ -1,4 +1,4 @@
-mod fixture;
+pub(crate) mod fixture;
 
 use super::*;
 use fixture::{FILE, LEAF, Server};
@@ -190,10 +190,10 @@ fn disk_lists_pages_and_validates_bytes_and_versions() -> Result<()> {
     Ok(())
 }
 
-struct TestRoot(PathBuf);
+pub(crate) struct TestRoot(pub(crate) PathBuf);
 
 impl TestRoot {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

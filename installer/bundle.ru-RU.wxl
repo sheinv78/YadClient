@@ -63,4 +63,9 @@
   <String Id="FilesInUseRetryButton" Value="Повторить" />
   <String Id="FilesInUseIgnoreButton" Value="Пропустить" />
   <String Id="FilesInUseExitButton" Value="Выйти" />
+  <UI Control="InstallButton" Width="112" />
+  <UI Control="RepairButton" Width="112" />
+  <UI Control="LaunchButton" Width="156" />
+  <UI Control="SuccessRestartButton" Width="116" />
+  <UI Control="FailureRestartButton" Width="116" />
 </WixLocalization>

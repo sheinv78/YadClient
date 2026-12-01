@@ -108,6 +108,7 @@ impl Volume {
                     e.stage(self, false)?;
                 }
                 let node = Arc::new(Mutex::new(e));
+                ns.listed.remove(&key(&parent.key));
                 ns.nodes.insert(key(&path), node.clone());
                 node
             }
@@ -143,12 +144,20 @@ impl Volume {
                 .map_err(|e| status(e.into()))?;
         } else {
             let id = e.resource.identity();
+            let versioned = e.resource.md5.as_ref().is_some_and(|s| !s.is_empty())
+                || e.resource.revision.is_some();
             drop(e);
-            self.disk
-                .open_range(&id, length as i64, offset, offset + count as i64)
-                .map_err(status)?
-                .read_exact(&mut out[..count])
-                .map_err(|e| status(e.into()))?;
+            if versioned && !id.version.is_empty() {
+                self.reads
+                    .read(&self.disk, &id, length, offset as u64, &mut out[..count])
+                    .map_err(status)?;
+            } else {
+                self.disk
+                    .open_range(&id, length as i64, offset, offset + count as i64)
+                    .map_err(status)?
+                    .read_exact(&mut out[..count])
+                    .map_err(|error| status(error.into()))?;
+            }
         }
         Ok(count as u32)
     }

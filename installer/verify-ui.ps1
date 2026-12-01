@@ -7,6 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -Namespace YadClientTest -Name SetupWindow -MemberDefinition @'
 public delegate bool EnumWindow(IntPtr window, IntPtr context);
+[StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+[DllImport("user32")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+[DllImport("user32")] public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+[DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr window);
+[DllImport("user32")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 [DllImport("user32")] static extern bool EnumWindows(EnumWindow callback, IntPtr context);
 [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent, EnumWindow callback, IntPtr context);
 [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
@@ -23,14 +28,14 @@ public sealed class Button {
     public bool Checkbox;
     public bool Enabled;
 }
-public static Button[] Buttons(int process) {
+public static Button[] Buttons(int process, string processName) {
     var found = new System.Collections.Generic.List<Button>();
     var text = new System.Text.StringBuilder(512);
     EnumWindows((root, _) => {
         int pid; GetWindowThreadProcessId(root, out pid);
         GetWindowText(root, text, text.Capacity);
         if (pid != process && (text.ToString().IndexOf("YadClient", StringComparison.OrdinalIgnoreCase) < 0 ||
-            !System.Diagnostics.Process.GetProcessById(pid).ProcessName.Equals("msiexec", StringComparison.OrdinalIgnoreCase))) return true;
+            !System.Diagnostics.Process.GetProcessById(pid).ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase))) return true;
         EnumChildWindows(root, (item, unused) => {
             GetClassName(item, text, text.Capacity);
             int style = GetWindowLong(item, -16);
@@ -51,14 +56,23 @@ $expectedGui = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplication
 if ((Test-Path -LiteralPath $expectedGui) -or (Get-Process yadclient-gui -ErrorAction SilentlyContinue)) {
     throw 'Interactive setup must be tested in a clean Windows profile.'
 }
-$start = [Diagnostics.ProcessStartInfo]::new('msiexec.exe')
+$bundle = [IO.Path]::GetExtension($Package) -ieq '.exe'
+$start = [Diagnostics.ProcessStartInfo]::new()
 $start.UseShellExecute = $false
-foreach ($argument in '/i', $Package, '/norestart', '/l*v', $Log) { $start.ArgumentList.Add($argument) }
+if ($bundle) {
+    $start.FileName = $Package
+    $processName = [IO.Path]::GetFileNameWithoutExtension($Package)
+    foreach ($argument in '/norestart', '/log', $Log) { $start.ArgumentList.Add($argument) }
+} else {
+    $start.FileName = 'msiexec.exe'
+    $processName = 'msiexec'
+    foreach ($argument in '/i', $Package, '/norestart', '/l*v', $Log) { $start.ArgumentList.Add($argument) }
+}
 $interactive = [Diagnostics.Process]::Start($start)
 function Find-Control([string]$Type, [string]$Pattern) {
     $deadline = [DateTime]::UtcNow.AddSeconds(55)
     do {
-        $buttons = [YadClientTest.SetupWindow]::Buttons($interactive.Id)
+        $buttons = [YadClientTest.SetupWindow]::Buttons($interactive.Id, $processName)
         foreach ($control in $buttons) {
             if ($control.Enabled -and $control.Checkbox -eq ($Type -eq 'CheckBox') -and $control.Name -match $Pattern) {
                 return $control.Handle
@@ -76,17 +90,60 @@ function Press-Control([IntPtr]$Handle) {
     }
 }
 
+function Get-Bounds([IntPtr]$Handle) {
+    $bounds = [YadClientTest.SetupWindow+Rect]::new()
+    if (![YadClientTest.SetupWindow]::GetWindowRect($Handle, [ref]$bounds)) { throw 'Missing window bounds.' }
+    return $bounds
+}
+
+function Test-LaunchButton([IntPtr]$Button, [IntPtr]$Close, [string]$Caption) {
+    Add-Type -AssemblyName System.Drawing
+    $window = [YadClientTest.SetupWindow]::GetAncestor($Button, 2)
+    $frame = Get-Bounds $window
+    $bounds = Get-Bounds $Button
+    $neighbor = Get-Bounds $Close
+    $scale = [YadClientTest.SetupWindow]::GetDpiForWindow($Button) / 96.0
+    $image = [Drawing.Bitmap]::new($frame.Right - $frame.Left, $frame.Bottom - $frame.Top)
+    $graphics = [Drawing.Graphics]::FromImage($image)
+    $font = [Drawing.Font]::new('Segoe UI', [float](12 * $scale), [Drawing.GraphicsUnit]::Pixel)
+    try {
+        $dc = $graphics.GetHdc()
+        try { $painted = [YadClientTest.SetupWindow]::PrintWindow($window, $dc, 2) }
+        finally { $graphics.ReleaseHdc($dc) }
+        if (!$painted) { throw 'Cannot capture the final installer page.' }
+        $image.Save([IO.Path]::ChangeExtension($Log, 'png'), [Drawing.Imaging.ImageFormat]::Png)
+        $width = $bounds.Right - $bounds.Left
+        $minimum = [math]::Ceiling($graphics.MeasureString($Caption, $font).Width + 12 * $scale)
+        $gap = $neighbor.Left - $bounds.Right
+        Write-Host "$Caption — button ${width}px, minimum ${minimum}px, gap ${gap}px."
+        if ($width -lt $minimum -or $bounds.Left -lt $frame.Left -or $gap -lt 4 * $scale) {
+            throw 'The launch caption is clipped or its button overlaps the adjacent control.'
+        }
+    } finally { $font.Dispose(); $graphics.Dispose(); $image.Dispose() }
+}
+
 try {
     $license = Find-Control CheckBox '.+'
-    Press-Control $license
-    Press-Control (Find-Control Button '^(Install|Установить)$')
-    $label = if ($Package -like '*-en-US.msi') { '^Launch YadClient$' } else { '^Запустить YadClient$' }
-    $choice = Find-Control CheckBox $label
-    if ([YadClientTest.SetupWindow]::SendMessage($choice, 0xF0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 1) {
-        throw 'Launching the desktop client must be checked by default.'
+    if ([YadClientTest.SetupWindow]::SendMessage($license, 0xF0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 1) {
+        Press-Control $license
     }
-    if (!$Launch) { Press-Control $choice }
-    Press-Control (Find-Control Button '^(Finish|Готово|Завершить)$')
+    Press-Control (Find-Control Button '^(Install|Установить)$')
+    $english = $Package -like '*-en-US.*'
+    if ($bundle) {
+        $caption = if ($english) { 'Launch' } else { 'Запустить YadClient' }
+        $button = Find-Control Button ('^' + [regex]::Escape($caption) + '$')
+        $close = Find-Control Button '^(Close|Закрыть)$'
+        Test-LaunchButton $button $close $caption
+        if ($Launch) { Press-Control $button } else { Press-Control $close }
+    } else {
+        $label = if ($english) { '^Launch YadClient$' } else { '^Запустить YadClient$' }
+        $choice = Find-Control CheckBox $label
+        if ([YadClientTest.SetupWindow]::SendMessage($choice, 0xF0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 1) {
+            throw 'Launching the desktop client must be checked by default.'
+        }
+        if (!$Launch) { Press-Control $choice }
+        Press-Control (Find-Control Button '^(Finish|Готово|Завершить)$')
+    }
     if (!$interactive.WaitForExit(30000) -or $interactive.ExitCode -ne 0) { throw 'Interactive setup did not finish.' }
     $timeout = if ($Launch) { 15 } else { 2 }
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)

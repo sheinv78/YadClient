@@ -1,0 +1,95 @@
+use super::*;
+use crate::tests::{
+    TestRoot,
+    fixture::{FILE, LEAF, Server},
+};
+
+#[test]
+fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let path = PathBuf::from("Архив").join(LEAF);
+    let lookup = || {
+        volume
+            .lookup(&mut volume.namespace.lock().unwrap(), &path)
+            .unwrap()
+    };
+    let file = lookup();
+    let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
+    let before = server.state.lock().unwrap().requests;
+    std::thread::scope(|scope| {
+        for offset in [0, 32768, 65536, 98304] {
+            let (file, volume, expected) = (&file, &volume, &expected);
+            scope.spawn(move || {
+                let mut out = [0; 4096];
+                assert_eq!(volume.read(file, offset as i64, &mut out), Ok(4096));
+                assert_eq!(&out, &expected[offset..offset + out.len()]);
+            });
+        }
+    });
+    for offset in (0..512 * 1024).step_by(4096) {
+        let mut out = [0; 4096];
+        assert_eq!(volume.read(&file, offset as i64, &mut out), Ok(4096));
+        assert_eq!(&out, &expected[offset..offset + out.len()]);
+    }
+    assert_eq!(server.state.lock().unwrap().requests - before, 3);
+
+    // Блок с неверным Content-Range нельзя оставить в кэше после ошибки.
+    let mut crossing = [0; 32];
+    let boundary = 512 * 1024 - 16;
+    server.state.lock().unwrap().wrong_range = true;
+    assert!(volume.read(&file, boundary as i64, &mut crossing).is_err());
+    server.state.lock().unwrap().wrong_range = false;
+    assert_eq!(volume.read(&file, boundary as i64, &mut crossing), Ok(32));
+    assert_eq!(crossing.as_slice(), &expected[boundary..boundary + 32]);
+    assert_eq!(
+        volume.read(&file, expected.len() as i64 - 2, &mut crossing),
+        Ok(2)
+    );
+
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(FILE)
+        .unwrap()
+        .as_mut()
+        .unwrap()[0] ^= 0xff;
+    let mut ns = volume.namespace.lock().unwrap();
+    ns.listed
+        .get_mut(&key(path.parent().unwrap()))
+        .unwrap()
+        .checked = Instant::now() - DIRECTORY_REFRESH;
+    let requests = server.state.lock().unwrap().requests;
+    volume.list(&mut ns, path.parent().unwrap()).unwrap();
+    drop(ns);
+    assert_eq!(server.state.lock().unwrap().requests, requests);
+    assert_eq!(
+        volume.refresh_requested_directory().as_deref(),
+        path.parent()
+    );
+    assert_eq!(volume.refresh_requested_directory(), None);
+    let mut first = [0];
+    assert_eq!(volume.read(&lookup(), 0, &mut first), Ok(1));
+    assert_eq!(first, [expected[0] ^ 0xff]);
+    drop(volume);
+    assert_eq!(std::fs::read_dir(&storage.0)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn explorer_reuses_space_until_its_deadline() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    for _ in 0..10 {
+        assert_eq!(volume.space()?, (1_000_000_000, 999_800_000));
+    }
+    assert_eq!(server.state.lock().unwrap().requests, 1);
+    volume.space.lock().unwrap().as_mut().unwrap().0 = Instant::now() - SPACE_TTL;
+    volume.space()?;
+    assert_eq!(server.state.lock().unwrap().requests, 2);
+    Ok(())
+}

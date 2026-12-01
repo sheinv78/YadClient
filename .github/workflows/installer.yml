@@ -38,9 +38,12 @@ jobs:
         shell: pwsh
         run: |
           $setup = Get-Item 'target/installer/YadClient-*-x64.exe'
+          $english = Get-Item 'target/installer/YadClient-*-x64-en-US.exe'
+          ./installer/verify-ui.ps1 -Package $english.FullName -Log (Join-Path $PWD 'target/installer/bundle-smoke-en.log') -Launch $false
+          $p = Start-Process $english.FullName -ArgumentList '/uninstall','/quiet','/norestart' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "English bundle uninstall failed: $($p.ExitCode)" }
           $log = Join-Path $PWD 'target/installer/bundle-smoke.log'
-          $p = Start-Process $setup.FullName -ArgumentList '/quiet','/norestart','/log',$log -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
+          ./installer/verify-ui.ps1 -Package $setup.FullName -Log $log -Launch $true
           try {
             $env:WINFSP_SDK = (Resolve-Path 'target/winfsp-sdk/DYNAMIC').Path
             cargo test --locked
@@ -62,6 +65,13 @@ jobs:
           path: |
             target/installer/smoke/*/*.log
             target/installer/bundle-smoke*.log
+          if-no-files-found: ignore
+      - name: Save the final installer screens
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-ui
+          path: target/installer/bundle-smoke*.png
           if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

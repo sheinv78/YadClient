@@ -1,7 +1,10 @@
+mod cache;
 mod handler;
 mod library;
 mod native;
 mod spool;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     Result,
@@ -25,6 +28,9 @@ use windows_sys::Win32::Foundation::*;
 
 type Node = Arc<Mutex<Entry>>;
 type Table = HashMap<String, Node>;
+const DIRECTORY_REFRESH: Duration = Duration::from_secs(5);
+const MAX_DIRECTORY_AGE: Duration = Duration::from_secs(60);
+const SPACE_TTL: Duration = Duration::from_secs(30);
 
 struct Entry {
     key: PathBuf,
@@ -142,7 +148,12 @@ impl Entry {
 
 struct Namespace {
     nodes: Table,
-    listed: HashMap<String, Instant>,
+    listed: HashMap<String, Listing>,
+}
+
+struct Listing {
+    checked: Instant,
+    refresh_requested: bool,
 }
 
 pub(crate) struct Volume {
@@ -150,6 +161,8 @@ pub(crate) struct Volume {
     label: U16CString,
     serial: u32,
     spool: PathBuf,
+    reads: cache::ReadCache,
+    space: Mutex<Option<(Instant, (u64, u64))>>,
     namespace: Mutex<Namespace>,
     open_files: Mutex<HashMap<usize, Box<Node>>>,
 }
@@ -176,6 +189,8 @@ impl Volume {
         Ok(Self {
             disk,
             spool,
+            reads: cache::ReadCache::new(storage),
+            space: Mutex::new(None),
             serial: hash(account) as u32,
             label: U16CString::from_str(label)?,
             open_files: Mutex::new(HashMap::new()),
@@ -199,12 +214,12 @@ impl Volume {
 
     fn list(&self, ns: &mut Namespace, path: &Path) -> OperationResult<()> {
         let index = key(path);
-        if ns
-            .listed
-            .get(&index)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-        {
-            return Ok(());
+        if let Some(listing) = ns.listed.get_mut(&index) {
+            let age = listing.checked.elapsed();
+            if age < MAX_DIRECTORY_AGE {
+                listing.refresh_requested |= age >= DIRECTORY_REFRESH;
+                return Ok(());
+            }
         }
         let dir = self.lookup(ns, path)?;
         let dir = dir.lock().unwrap();
@@ -216,31 +231,121 @@ impl Volume {
         drop(dir);
         let resources = match self.disk.list(&remote) {
             Ok(r) => r,
-            Err(_) if ns.listed.contains_key(&index) => return Ok(()),
-            Err(e) => return Err(status(e)),
+            Err(error) => {
+                if let Some(previous) = ns.listed.get_mut(&index) {
+                    previous.checked = Instant::now();
+                    return Ok(());
+                }
+                return Err(status(error));
+            }
         };
+        Self::apply_listing(ns, index, &base, resources);
+        Ok(())
+    }
+
+    fn apply_listing(
+        ns: &mut Namespace,
+        index: String,
+        base: &Path,
+        resources: Vec<Resource>,
+    ) -> bool {
         let mut children = std::collections::HashSet::new();
+        let mut removed_dirs = Vec::new();
+        let mut changed = false;
         for (name, resource) in names::named_resources(resources) {
             let child = base.join(name);
             let k = key(&child);
             children.insert(k.clone());
             let node = ns.nodes.entry(k).or_insert_with(|| {
+                changed = true;
                 Arc::new(Mutex::new(Entry::new(child.clone(), resource.clone())))
             });
             let mut entry = node.lock().unwrap();
-            if entry.pending.is_none() && entry.handles == 0 {
+            if entry.pending.is_none()
+                && entry.handles == 0
+                && (entry.resource != resource || entry.deleted)
+            {
+                changed = true;
+                if entry.is_dir() && resource.kind != Kind::Dir {
+                    removed_dirs.push(key(&entry.key));
+                }
                 *entry = Entry::new(child, resource);
             }
         }
         ns.nodes.retain(|k, node| {
+            if Path::new(k).parent() != Some(Path::new(&index)) || children.contains(k) {
+                return true;
+            }
             let entry = node.lock().unwrap();
-            entry.key.parent() != Some(&base)
-                || children.contains(k)
-                || entry.pending.is_some()
-                || entry.handles != 0
+            if entry.is_dir() {
+                removed_dirs.push(k.clone());
+            }
+            let keep = entry.pending.is_some() || entry.handles != 0;
+            changed |= !keep;
+            keep
         });
-        ns.listed.insert(index, Instant::now());
-        Ok(())
+        if !removed_dirs.is_empty() {
+            ns.listed.retain(|dir, _| {
+                !removed_dirs
+                    .iter()
+                    .any(|removed| Path::new(dir).starts_with(removed))
+            });
+        }
+        ns.listed.insert(
+            index,
+            Listing {
+                checked: Instant::now(),
+                refresh_requested: false,
+            },
+        );
+        changed
+    }
+
+    fn refresh_requested_directory(&self) -> Option<PathBuf> {
+        let request = {
+            let mut ns = self.namespace.lock().unwrap();
+            let (index, listing) = ns
+                .listed
+                .iter_mut()
+                .find(|(_, listing)| listing.refresh_requested)?;
+            listing.refresh_requested = false;
+            let (index, checked) = (index.clone(), listing.checked);
+            let node = ns.nodes.get(&index)?;
+            let dir = node.lock().unwrap();
+            (index, checked, dir.key.clone(), dir.resource.path.clone())
+        };
+        let (index, checked, base, remote) = request;
+        // Пока Яндекс отвечает, Проводник может открывать файлы по прежнему снимку.
+        let resources = self.disk.list(&remote);
+        let mut ns = self.namespace.lock().unwrap();
+        if let Some(listing) = ns.listed.get_mut(&index)
+            && listing.checked == checked
+        {
+            if let Ok(resources) = resources {
+                if Self::apply_listing(&mut ns, index, &base, resources) {
+                    return Some(base);
+                }
+            } else {
+                listing.checked = Instant::now();
+                listing.refresh_requested = false;
+            }
+        }
+        None
+    }
+
+    fn space(&self) -> Result<(u64, u64)> {
+        let mut cached = self.space.lock().unwrap();
+        if let Some((checked, space)) = *cached
+            && checked.elapsed() < SPACE_TTL
+        {
+            return Ok(space);
+        }
+        let space = match self.disk.space() {
+            Ok(space) => space,
+            Err(error) => cached.as_ref().map(|(_, space)| *space).ok_or(error)?,
+        };
+        *cached = Some((Instant::now(), space));
+        Ok(space)
     }
 
     fn retry(&self) -> Result<()> {
@@ -252,19 +357,23 @@ impl Volume {
             .values()
             .cloned()
             .collect();
-        let mut changed = false;
+        let mut changed = Vec::new();
         let mut result = Ok(());
         for node in nodes {
             let mut e = node.lock().unwrap();
             if e.handles == 0 && e.pending.is_some() {
                 match e.publish(self) {
-                    Ok(done) => changed |= done,
+                    Ok(true) => changed.push(key(e.key.parent().unwrap())),
+                    Ok(false) => (),
                     Err(error) => result = Err(error),
                 }
             }
         }
-        if changed {
-            self.namespace.lock().unwrap().listed.clear();
+        if !changed.is_empty() {
+            let mut ns = self.namespace.lock().unwrap();
+            for parent in changed {
+                ns.listed.remove(&parent);
+            }
         }
         result
     }
@@ -310,6 +419,20 @@ impl Volume {
                 }
                 if stop() {
                     break;
+                }
+                if let Some(folder) = self.refresh_requested_directory() {
+                    use windows_sys::Win32::UI::Shell::{
+                        SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify,
+                    };
+                    let path = crate::wide(crate::drive::Drive::path(letter).join(folder));
+                    unsafe {
+                        SHChangeNotify(
+                            SHCNE_UPDATEDIR as i32,
+                            SHCNF_PATHW,
+                            path.as_ptr().cast(),
+                            std::ptr::null(),
+                        )
+                    };
                 }
             }
             Ok(())

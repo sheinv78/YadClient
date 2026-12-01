@@ -17,6 +17,7 @@ pub struct State {
     pub omit_revision: bool,
     pub revision_checks: usize,
     pub downloads: usize,
+    pub requests: usize,
     pub pages: Vec<usize>,
     pub wrong_range: bool,
     pub ignore_range: bool,
@@ -53,6 +54,7 @@ impl Server {
             omit_revision: false,
             revision_checks: 0,
             downloads: 0,
+            requests: 0,
             pages: Vec::new(),
             wrong_range: false,
             ignore_range: false,
@@ -129,6 +131,7 @@ fn respond(
     body: Vec<u8>,
     state: &mut State,
 ) {
+    state.requests += 1;
     let pairs: BTreeMap<_, _> = url.query_pairs().collect();
     let path = pairs.get("path").map(|s| s.as_ref()).unwrap_or("");
     let send = |socket: &mut TcpStream, status: &str, extra: &str, bytes: &[u8]| {

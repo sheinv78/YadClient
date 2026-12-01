@@ -213,7 +213,7 @@ extern "C" fn yad_rename(v: &Volume, node: &Node, dest: *const u16, replace: u8)
 #[unsafe(no_mangle)]
 extern "C" fn yad_space(v: &Volume, total: &mut u64, free: &mut u64) -> i32 {
     operation(|| {
-        (*total, *free) = v.disk.space().map_err(status)?;
+        (*total, *free) = v.space().map_err(status)?;
         Ok(())
     })
 }
@@ -228,9 +228,13 @@ extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *
             entries.insert(".".to_owned(), (".".to_owned(), node.clone()));
             entries.insert("..".to_owned(), ("..".to_owned(), v.lookup(&mut ns, up)?));
         }
-        for child in ns.nodes.values() {
+        let parent_index = key(&parent);
+        for (index, child) in &ns.nodes {
+            if Path::new(index).parent() != Some(Path::new(&parent_index)) {
+                continue;
+            }
             let e = child.lock().unwrap();
-            if e.deleted || e.key.parent() != Some(&parent) {
+            if e.deleted {
                 continue;
             }
             let name = e.key.file_name().unwrap().to_string_lossy().into_owned();
