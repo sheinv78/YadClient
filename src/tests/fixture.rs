@@ -40,6 +40,12 @@ pub struct Server {
 
 impl Server {
     pub fn new() -> Self {
+        Self::with_responder(respond)
+    }
+
+    pub fn with_responder(
+        respond: fn(&mut TcpStream, &str, &Url, &BTreeMap<String, String>, Vec<u8>, &mut State),
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let files = BTreeMap::from([
@@ -115,6 +121,10 @@ impl Server {
     pub fn disk(&self) -> Disk {
         Disk::connect(&format!("http://{}/v1/disk", self.address), "fixture").unwrap()
     }
+
+    pub fn origin(&self) -> String {
+        format!("http://{}/", self.address)
+    }
 }
 
 impl Drop for Server {
@@ -131,6 +141,17 @@ fn resource(path: &str, data: Option<&Vec<u8>>, revision: u64) -> Value {
         "size":data.map(Vec::len), "md5":data.map(|d| crate::journal::copy_digest(&d[..], io::sink()).unwrap()), "revision":revision, "created":"2025-01-02T03:04:05Z","modified":"2025-01-02T06:04:05+03:00"})
 }
 
+pub fn send(socket: &mut TcpStream, status: &str, extra: &str, bytes: &[u8]) {
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n",
+        bytes.len()
+    )
+    .unwrap();
+    // Клиент может законно закрыть соединение после чтения части ответа HTTP 200.
+    let _ = socket.write_all(bytes);
+}
+
 fn respond(
     stream: &mut TcpStream,
     method: &str,
@@ -142,16 +163,6 @@ fn respond(
     state.requests += 1;
     let pairs: BTreeMap<_, _> = url.query_pairs().collect();
     let path = pairs.get("path").map(|s| s.as_ref()).unwrap_or("");
-    let send = |socket: &mut TcpStream, status: &str, extra: &str, bytes: &[u8]| {
-        write!(
-            socket,
-            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n",
-            bytes.len()
-        )
-        .unwrap();
-        // Клиент может законно закрыть соединение после чтения части ответа HTTP 200.
-        let _ = socket.write_all(bytes);
-    };
     if url.path() == "/upload" {
         assert_eq!(method, "PUT");
         assert!(!headers.contains_key("authorization"));

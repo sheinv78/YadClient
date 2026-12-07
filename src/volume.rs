@@ -8,12 +8,12 @@ mod spool;
 mod tests;
 
 use crate::{
-    Result,
-    disk::{self, Disk, Kind, Resource},
-    names,
+    Result, names,
+    provider::{Kind, ROOT, Resource},
     runtime::Progress,
 };
 type OperationResult<T> = std::result::Result<T, i32>;
+use crate::provider::CloudStorage;
 use spool::Pending;
 use std::{
     collections::HashMap,
@@ -78,6 +78,7 @@ fn make_resource(path: String, kind: Kind) -> Resource {
         modified: String::new(),
         revision: None,
         md5: None,
+        etag: None,
     }
 }
 
@@ -104,26 +105,11 @@ impl Entry {
             restored: false,
         }
     }
-    fn remote_audio(&self) -> bool {
-        self.pending.is_none()
-            && (self
-                .resource
-                .md5
-                .as_ref()
-                .is_some_and(|md5| !md5.is_empty())
-                || self.resource.revision.is_some())
-            && !self.is_dir()
-            && self
-                .key
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
-    }
-
     fn is_dir(&self) -> bool {
         self.resource.kind == Kind::Dir
     }
 
-    fn verify_restored(&mut self, disk: &Disk) -> OperationResult<()> {
+    fn verify_restored(&mut self, disk: &dyn CloudStorage) -> OperationResult<()> {
         if self.restored {
             let original = &self.resource;
             let current = disk.resource(&original.path).map_err(status)?;
@@ -146,7 +132,7 @@ impl Entry {
             self.pending = Some(
                 Pending::create(
                     &volume.spool,
-                    &volume.disk,
+                    volume.disk.as_ref(),
                     &self.key,
                     &self.resource,
                     preserve,
@@ -170,7 +156,7 @@ impl Entry {
         let Some(pending) = &self.pending else {
             return Ok(false);
         };
-        let saved = pending.publish(&volume.spool, &volume.disk)?;
+        let saved = pending.publish(&volume.spool, volume.disk.as_ref())?;
         pending.retire(&volume.spool)?;
         self.pending = None;
         if saved.path != self.resource.path {
@@ -232,12 +218,12 @@ struct Listing {
 }
 
 pub(crate) struct Volume {
-    disk: Disk,
+    disk: Box<dyn CloudStorage>,
     label: U16CString,
     serial: u32,
     spool: PathBuf,
     reads: cache::ReadCache,
-    audio_updates: Mutex<HashMap<PathBuf, Instant>>,
+    recall_updates: Mutex<HashMap<PathBuf, Instant>>,
     space: Mutex<Option<(Instant, (u64, u64))>>,
     namespace: Mutex<Namespace>,
     directory_ready: Condvar,
@@ -245,7 +231,12 @@ pub(crate) struct Volume {
 }
 
 impl Volume {
-    pub(crate) fn new(disk: Disk, account: &str, label: &str, storage: &Path) -> Result<Self> {
+    pub(crate) fn new(
+        disk: impl Into<Box<dyn CloudStorage>>,
+        account: &str,
+        label: &str,
+        storage: &Path,
+    ) -> Result<Self> {
         let spool = spool_directory(storage, account);
         let snapshots = listings::Listings::load(
             storage
@@ -254,10 +245,7 @@ impl Volume {
                 .join("listings-v1.json"),
         );
         let mut nodes = Table::new();
-        let root = Entry::new(
-            PathBuf::new(),
-            make_resource(disk::ROOT.to_owned(), Kind::Dir),
-        );
+        let root = Entry::new(PathBuf::new(), make_resource(ROOT.to_owned(), Kind::Dir));
         nodes.insert(String::new(), Arc::new(Mutex::new(root)));
         for pending in Pending::load(&spool)? {
             let mut entry = Entry::new(pending.key.clone(), pending.original.clone());
@@ -270,10 +258,10 @@ impl Volume {
             }
         }
         Ok(Self {
-            disk,
+            disk: disk.into(),
             spool,
             reads: cache::ReadCache::new(storage),
-            audio_updates: Mutex::default(),
+            recall_updates: Mutex::default(),
             space: Mutex::new(None),
             serial: hash(account) as u32,
             label: U16CString::from_str(label)?,
@@ -487,10 +475,10 @@ impl Volume {
         }
     }
 
-    fn notify_cached_audio(&self, letter: char) {
+    fn notify_cached_files(&self, letter: char) {
         use windows_sys::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
         let ready: Vec<_> = self
-            .audio_updates
+            .recall_updates
             .lock()
             .unwrap()
             .extract_if(|_, since| {
@@ -584,7 +572,11 @@ impl Volume {
         }
         let mount = native::Mount::start(self, letter)?;
         let result = (|| -> Result<()> {
-            let _appearance = crate::drive::Decoration::new(letter, &self.label.to_string()?)?;
+            let _appearance = crate::drive::Decoration::new(
+                letter,
+                &self.label.to_string()?,
+                self.disk.provider(),
+            )?;
             ready()?;
             let mut last = None;
             let mut last_cache_save = Instant::now();
@@ -605,7 +597,7 @@ impl Volume {
                     self.save_listings();
                     last_cache_save = Instant::now();
                 }
-                self.notify_cached_audio(letter);
+                self.notify_cached_files(letter);
                 if std::mem::take(&mut warm_root) {
                     // Диск уже подключён. Первый запрос Проводника может разделить этот ответ.
                     drop(self.directory(Path::new(""), true));

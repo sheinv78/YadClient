@@ -1,8 +1,5 @@
-use crate::{
-    Result,
-    disk::{Disk, Identity},
-    journal,
-};
+use crate::provider::CloudStorage;
+use crate::{Result, journal, provider::Identity};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -12,7 +9,7 @@ use std::sync::{Condvar, Mutex};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 const BLOCK_SIZE: u64 = 512 * 1024;
-const PHOTO_HEADER: u64 = 64 * 1024;
+const INITIAL_BLOCK_SIZE: u64 = 64 * 1024;
 const SEQUENTIAL_BLOCKS: usize = 8;
 const SLOTS: usize = 128;
 
@@ -23,25 +20,10 @@ struct Block {
     start: u64,
 }
 
-fn header_size(file: &Identity) -> u64 {
-    let extension = Path::new(&file.path)
-        .extension()
-        .and_then(|value| value.to_str());
-    if extension.is_some_and(|ext| {
-        ["jpg", "jpeg", "tif", "tiff", "heic", "heif"]
-            .iter()
-            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-    }) {
-        PHOTO_HEADER
-    } else {
-        BLOCK_SIZE
-    }
-}
-
 impl Block {
     fn end(&self) -> u64 {
         let end = if self.start == 0 {
-            header_size(&self.file)
+            INITIAL_BLOCK_SIZE
         } else {
             (self.start / BLOCK_SIZE + 1) * BLOCK_SIZE
         };
@@ -61,28 +43,33 @@ struct Slots {
 }
 
 impl Slots {
-    fn reserve(&mut self, first: Block) -> Vec<Block> {
+    fn reserve(&mut self, first: Block, requested: usize) -> Vec<Block> {
         let sequential = self.recent.back().is_some_and(|(previous, _)| {
             previous.file == first.file
                 && previous.size == first.size
                 && previous.end() == first.start
         });
+        let limit = if first.start == 0 && requested >= INITIAL_BLOCK_SIZE as usize {
+            2
+        } else if sequential && first.start >= BLOCK_SIZE {
+            SEQUENTIAL_BLOCKS
+        } else {
+            1
+        };
         let mut blocks = vec![first];
-        if sequential && blocks[0].start >= BLOCK_SIZE {
-            for _ in 1..SEQUENTIAL_BLOCKS {
-                let last = blocks.last().unwrap();
-                if last.end() == last.size {
-                    break;
-                }
-                let next = Block {
-                    start: last.end(),
-                    ..last.clone()
-                };
-                if self.loading.contains(&next) || self.recent.iter().any(|(key, _)| *key == next) {
-                    break;
-                }
-                blocks.push(next);
+        for _ in 1..limit {
+            let last = blocks.last().unwrap();
+            if last.end() == last.size {
+                break;
             }
+            let next = Block {
+                start: last.end(),
+                ..last.clone()
+            };
+            if self.loading.contains(&next) || self.recent.iter().any(|(key, _)| *key == next) {
+                break;
+            }
+            blocks.push(next);
         }
         self.loading.extend(blocks.iter().cloned());
         blocks
@@ -153,8 +140,8 @@ impl ReadCache {
         }
     }
 
-    pub fn contains_entire_mp3(&self, file: &Identity, size: u64) -> bool {
-        let needed = size.div_ceil(BLOCK_SIZE);
+    pub fn contains_entire_file(&self, file: &Identity, size: u64) -> bool {
+        let needed = size.div_ceil(BLOCK_SIZE) + u64::from(size > INITIAL_BLOCK_SIZE);
         if needed == 0 || needed > SLOTS as u64 {
             return false;
         }
@@ -169,16 +156,15 @@ impl ReadCache {
 
     pub fn read(
         &self,
-        disk: &Disk,
+        disk: &dyn CloudStorage,
         file: &Identity,
         size: u64,
         mut start: u64,
         mut out: &mut [u8],
     ) -> Result<()> {
         while !out.is_empty() {
-            let header = header_size(file);
-            let block_start = if (header..BLOCK_SIZE).contains(&start) {
-                header
+            let block_start = if (INITIAL_BLOCK_SIZE..BLOCK_SIZE).contains(&start) {
+                INITIAL_BLOCK_SIZE
             } else {
                 start / BLOCK_SIZE * BLOCK_SIZE
             };
@@ -197,7 +183,13 @@ impl ReadCache {
         Ok(())
     }
 
-    fn read_block(&self, disk: &Disk, block: Block, offset: usize, out: &mut [u8]) -> Result<()> {
+    fn read_block(
+        &self,
+        disk: &dyn CloudStorage,
+        block: Block,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
         let mut slots = self.slots.lock().unwrap();
         loop {
             if slots.read(&block, offset, out) {
@@ -208,7 +200,7 @@ impl ReadCache {
             }
             slots = self.ready.wait(slots).unwrap();
         }
-        let blocks = slots.reserve(block);
+        let blocks = slots.reserve(block, out.len());
         drop(slots);
         let result = self.fetch(disk, &blocks, offset, out);
         let mut slots = self.slots.lock().unwrap();
@@ -219,7 +211,13 @@ impl ReadCache {
         result
     }
 
-    fn fetch(&self, disk: &Disk, blocks: &[Block], offset: usize, out: &mut [u8]) -> Result<()> {
+    fn fetch(
+        &self,
+        disk: &dyn CloudStorage,
+        blocks: &[Block],
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
         let first = &blocks[0];
         let mut input = disk.open_listed_range(
             &first.file,
@@ -228,7 +226,7 @@ impl ReadCache {
             blocks.last().unwrap().end() as i64,
         )?;
         // Даже при упреждающем чтении в памяти находится только один блок ответа.
-        let mut buffer = vec![0; first.length()];
+        let mut buffer = vec![0; blocks.iter().map(Block::length).max().unwrap()];
         for (index, block) in blocks.iter().enumerate() {
             let bytes = &mut buffer[..block.length()];
             if let Err(error) = input.read_exact(bytes) {

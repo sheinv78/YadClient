@@ -1,10 +1,13 @@
 use crate::Result;
+use crate::i18n::Text;
+use crate::provider::{CloudStorage, ReadStream, http::validate_range};
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, RANGE};
 use reqwest::{Method, StatusCode, Url, redirect};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, Read};
+#[cfg(test)]
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +15,21 @@ const API: &str = "https://cloud-api.yandex.net/v1/disk";
 const PAGE_SIZE: usize = 200;
 
 const RESOURCE_FIELDS: &str = "type,name,path,size,created,modified,revision,md5";
-pub const ROOT: &str = "disk:/";
+pub(crate) use crate::provider::{Identity, Kind, ROOT, Resource, User};
+
+pub(crate) static MODULE: crate::provider::CloudModule = crate::provider::CloudModule {
+    name: Text::YandexName,
+    title: Text::Title,
+    sign_in: Text::SignInToConnect,
+    connected: Text::ConnectedAccount,
+    connecting: Text::Connecting,
+    command: None,
+    directory: "",
+    default_letter: 'Y',
+    password: None,
+    signed_in: || crate::credentials::read().is_ok_and(|token| !token.is_empty()),
+    session: || Ok(Box::new(Disk::new(&crate::credentials::read()?)?)),
+};
 
 pub struct Disk {
     api: Client,
@@ -25,24 +42,6 @@ pub struct Disk {
 #[derive(Deserialize)]
 struct Account {
     user: User,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct User {
-    pub uid: String,
-    login: Option<String>,
-    display_name: Option<String>,
-}
-
-impl User {
-    pub fn drive_label(&self) -> &str {
-        [self.login.as_deref(), self.display_name.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|value| !value.is_empty() && !value.chars().any(char::is_control))
-            .unwrap_or("YadClient")
-    }
 }
 
 #[derive(Deserialize)]
@@ -91,73 +90,7 @@ struct Link {
     operation_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Dir,
-    File,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Resource {
-    #[serde(rename = "type")]
-    pub kind: Kind,
-    pub name: String,
-    pub path: String,
-    pub size: Option<i64>,
-    pub created: String,
-    pub modified: String,
-    pub revision: Option<u64>,
-    pub md5: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct Identity {
-    pub path: String,
-    pub version: String,
-}
-
-impl Resource {
-    pub fn identity(&self) -> Identity {
-        let version = match self.kind {
-            Kind::Dir => String::new(),
-            Kind::File => self
-                .md5
-                .clone()
-                .or_else(|| self.revision.map(|n| n.to_string()))
-                .unwrap_or_else(|| self.modified.clone()),
-        };
-        Identity {
-            path: self.path.clone(),
-            version,
-        }
-    }
-
-    pub fn length(&self) -> Result<i64> {
-        match self.kind {
-            Kind::Dir => Ok(0),
-            Kind::File => self
-                .size
-                .filter(|size| *size >= 0)
-                .ok_or_else(|| format!("Missing file size for {}", self.path).into()),
-        }
-    }
-}
-
 impl Disk {
-    pub fn space(&self) -> Result<(u64, u64)> {
-        #[derive(Deserialize)]
-        struct Space {
-            total_space: u64,
-            used_space: u64,
-        }
-        let space: Space = self.get("", &[("fields", "total_space,used_space")])?;
-        Ok((
-            space.total_space,
-            space.total_space.saturating_sub(space.used_space),
-        ))
-    }
-
     pub fn new(token: &str) -> Result<Self> {
         Self::connect(API, token)
     }
@@ -211,15 +144,6 @@ impl Disk {
         Ok(response.json().map_err(|e| e.without_url())?)
     }
 
-    pub fn user(&self) -> Result<User> {
-        let account: Account =
-            self.get("", &[("fields", "user.uid,user.login,user.display_name")])?;
-        if account.user.uid.is_empty() {
-            return Err("Disk API returned an empty account identifier".into());
-        }
-        Ok(account.user)
-    }
-
     pub fn revision(&self) -> Result<Option<u64>> {
         #[derive(Deserialize)]
         struct DiskInfo {
@@ -244,24 +168,6 @@ impl Disk {
             &[("path", probe), ("overwrite", "false")],
         )?;
         Ok(())
-    }
-
-    pub fn resource(&self, path: &str) -> Result<Option<Resource>> {
-        let response = self.request(
-            Method::GET,
-            "/resources",
-            &[("path", path), ("fields", RESOURCE_FIELDS)],
-        )?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(Some(
-            response
-                .error_for_status()
-                .map_err(|e| e.without_url())?
-                .json()
-                .map_err(|e| e.without_url())?,
-        ))
     }
 
     fn wait_operation(&self, link: Url) -> Result<()> {
@@ -307,10 +213,6 @@ impl Disk {
             return Err(format!("Unexpected API status {}", response.status()).into());
         }
         Ok(())
-    }
-
-    pub fn mkdir(&self, path: &str) -> Result<()> {
-        self.finish(self.request(Method::PUT, "/resources", &[("path", path)])?)
     }
 
     pub fn move_new(&self, from: &str, to: &str) -> Result<()> {
@@ -366,7 +268,108 @@ impl Disk {
         Ok(())
     }
 
-    pub fn list(&self, parent: &str) -> Result<Vec<Resource>> {
+    fn download_range(&self, href: &str, start: i64, end: i64) -> Result<Response> {
+        // Ссылка подписана Яндексом. Заголовок OAuth нужен только серверу API.
+        let url = Url::parse(href).map_err(|_| "Invalid download URL")?;
+        Ok(self
+            .downloads
+            .get(url)
+            .header(RANGE, format!("bytes={start}-{}", end - 1))
+            .send()
+            .map_err(|e| e.without_url())?)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads a sample file from YADCLIENT_TEST_PHOTO_FOLDER on the signed-in account"]
+fn listed_download_link_reads_the_expected_photo_version() -> Result<()> {
+    let disk = Disk::new(&crate::credentials::read()?)?;
+    let directory = std::env::var("YADCLIENT_TEST_PHOTO_FOLDER")?;
+    let photo = disk
+        .list(&directory)?
+        .into_iter()
+        .find(|r| r.kind == Kind::File && r.length().unwrap_or(0) > 0)
+        .ok_or("No downloadable file in the sample directory")?;
+    let href = disk
+        .listed_links
+        .lock()
+        .unwrap()
+        .entries
+        .get(&photo.identity())
+        .cloned()
+        .flatten()
+        .ok_or("No link in directory response")?;
+    let response = disk.download_range(&href, 0, 1)?;
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok());
+    eprintln!(
+        "Listing includes a link; range status {}; ETag matches MD5: {}",
+        response.status(),
+        etag.is_some_and(|v| Some(v.trim_matches('"')) == photo.md5.as_deref())
+    );
+    let mut from_listing = [0; 1];
+    let mut from_download = [0; 1];
+    let size = photo.length()?;
+    disk.open_listed_range(&photo.identity(), size, 0, 1)?
+        .read_exact(&mut from_listing)?;
+    disk.open_range(&photo.identity(), size, 0, 1)?
+        .read_exact(&mut from_download)?;
+    assert_eq!(from_listing, from_download);
+    Ok(())
+}
+
+impl CloudStorage for Disk {
+    fn provider(&self) -> crate::Provider {
+        crate::Provider::Yandex
+    }
+    fn space(&self) -> Result<(u64, u64)> {
+        #[derive(Deserialize)]
+        struct Space {
+            total_space: u64,
+            used_space: u64,
+        }
+        let space: Space = self.get("", &[("fields", "total_space,used_space")])?;
+        Ok((
+            space.total_space,
+            space.total_space.saturating_sub(space.used_space),
+        ))
+    }
+
+    fn user(&self) -> Result<User> {
+        let account: Account =
+            self.get("", &[("fields", "user.uid,user.login,user.display_name")])?;
+        if account.user.uid.is_empty() {
+            return Err("Disk API returned an empty account identifier".into());
+        }
+        Ok(account.user)
+    }
+
+    fn resource(&self, path: &str) -> Result<Option<Resource>> {
+        let response = self.request(
+            Method::GET,
+            "/resources",
+            &[("path", path), ("fields", RESOURCE_FIELDS)],
+        )?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(
+            response
+                .error_for_status()
+                .map_err(|e| e.without_url())?
+                .json()
+                .map_err(|e| e.without_url())?,
+        ))
+    }
+
+    fn mkdir(&self, path: &str) -> Result<()> {
+        self.finish(self.request(Method::PUT, "/resources", &[("path", path)])?)
+    }
+
+    fn list(&self, parent: &str) -> Result<Vec<Resource>> {
         let fields = format!(
             "_embedded.offset,_embedded.total,_embedded.items.file,{}",
             RESOURCE_FIELDS
@@ -434,13 +437,13 @@ impl Disk {
         }
     }
 
-    pub fn open_range(
+    fn open_range(
         &self,
         identity: &Identity,
         size: i64,
         start: i64,
         end: i64,
-    ) -> Result<Response> {
+    ) -> Result<ReadStream> {
         if !(0 <= start && start < end && end <= size) {
             return Err("Invalid file range".into());
         }
@@ -453,27 +456,16 @@ impl Disk {
             return Err("The cloud file has changed; waiting for a directory refresh".into());
         }
         let response = self.download_range(&link.href, start, end)?;
-        Self::validate_range(response, size, start, end)
+        validate_range(response, size, start, end)
     }
 
-    fn download_range(&self, href: &str, start: i64, end: i64) -> Result<Response> {
-        // Ссылка подписана Яндексом. Заголовок OAuth нужен только серверу API.
-        let url = Url::parse(href).map_err(|_| "Invalid download URL")?;
-        Ok(self
-            .downloads
-            .get(url)
-            .header(RANGE, format!("bytes={start}-{}", end - 1))
-            .send()
-            .map_err(|e| e.without_url())?)
-    }
-
-    pub fn open_listed_range(
+    fn open_listed_range(
         &self,
         identity: &Identity,
         size: i64,
         start: i64,
         end: i64,
-    ) -> Result<Response> {
+    ) -> Result<ReadStream> {
         if !(0 <= start && start < end && end <= size) {
             return Err("Invalid file range".into());
         }
@@ -495,7 +487,7 @@ impl Disk {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.trim_matches('"'));
             if etag.is_some_and(|tag| tag.eq_ignore_ascii_case(&identity.version)) {
-                return Self::validate_range(response, size, start, end);
+                return validate_range(response, size, start, end);
             }
         }
         if let Some(href) = href
@@ -509,75 +501,18 @@ impl Disk {
         self.open_range(identity, size, start, end)
     }
 
-    fn validate_range(response: Response, size: i64, start: i64, end: i64) -> Result<Response> {
-        match response.status() {
-            StatusCode::PARTIAL_CONTENT => {
-                let expected = format!("bytes {start}-{}/{size}", end - 1);
-                if response
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    != Some(&expected)
-                {
-                    return Err("Download server returned a different byte range".into());
-                }
-                Ok(response)
-            }
-            StatusCode::OK => {
-                let mut response = response;
-                if response.content_length().is_some_and(|n| n != size as u64) {
-                    return Err("Download size differs from the placeholder".into());
-                }
-                if start > 0
-                    && io::copy(&mut (&mut response).take(start as u64), &mut io::sink())?
-                        != start as u64
-                {
-                    return Err("Download ended before the requested offset".into());
-                }
-                Ok(response)
-            }
-            status => Err(format!("Download server returned HTTP {status}").into()),
-        }
+    fn rename_entry(&self, from: &Resource, to: &str, replaced: Option<&Resource>) -> Result<()> {
+        self.rename(&from.path, to, replaced.is_some())
     }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "reads a sample file from YADCLIENT_TEST_PHOTO_FOLDER on the signed-in account"]
-fn listed_download_link_reads_the_expected_photo_version() -> Result<()> {
-    let disk = Disk::new(&crate::credentials::read()?)?;
-    let directory = std::env::var("YADCLIENT_TEST_PHOTO_FOLDER")?;
-    let photo = disk
-        .list(&directory)?
-        .into_iter()
-        .find(|r| r.kind == Kind::File && r.length().unwrap_or(0) > 0)
-        .ok_or("No downloadable file in the sample directory")?;
-    let href = disk
-        .listed_links
-        .lock()
-        .unwrap()
-        .entries
-        .get(&photo.identity())
-        .cloned()
-        .flatten()
-        .ok_or("No link in directory response")?;
-    let response = disk.download_range(&href, 0, 1)?;
-    let etag = response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok());
-    eprintln!(
-        "Listing includes a link; range status {}; ETag matches MD5: {}",
-        response.status(),
-        etag.is_some_and(|v| Some(v.trim_matches('"')) == photo.md5.as_deref())
-    );
-    let mut from_listing = [0; 1];
-    let mut from_download = [0; 1];
-    let size = photo.length()?;
-    disk.open_listed_range(&photo.identity(), size, 0, 1)?
-        .read_exact(&mut from_listing)?;
-    disk.open_range(&photo.identity(), size, 0, 1)?
-        .read_exact(&mut from_download)?;
-    assert_eq!(from_listing, from_download);
-    Ok(())
+    fn remove(&self, entry: &Resource) -> Result<()> {
+        self.trash(&entry.path, entry.md5.as_deref())
+    }
+    fn publish(
+        &self,
+        op: &crate::journal::Upload,
+        _: &Resource,
+        payload: &std::path::Path,
+    ) -> Result<Resource> {
+        crate::catalog::publish(self, op, payload)
+    }
 }

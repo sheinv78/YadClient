@@ -1,3 +1,4 @@
+use crate::provider::CloudStorage;
 mod explorer;
 pub(crate) use explorer::{application_icon, installed_registration, restore_presentation};
 

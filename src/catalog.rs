@@ -2,6 +2,7 @@ use crate::cloud::{self, LocalEntry};
 use crate::disk::{Disk, Kind, ROOT, Resource};
 use crate::i18n::{Language, Text};
 use crate::journal::{self, Journal, Record, Upload};
+use crate::provider::CloudStorage;
 use crate::{Result, names};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};

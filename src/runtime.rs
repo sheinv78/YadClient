@@ -1,9 +1,7 @@
+#[cfg(test)]
+use crate::provider::CloudStorage;
 use crate::{
-    Result, catalog, cloud,
-    cloud::Connection,
-    credentials,
-    disk::{Disk, User},
-    drive::Drive,
+    Provider, Result, catalog, cloud,
     i18n::{Language, Text},
     settings::{DriveLabel, PreviousRoot, Settings},
     wide,
@@ -18,14 +16,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
+#[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::{Console::*, Registry::*, Threading::*};
 use windows_sys::core::w;
 
 #[cfg(test)]
-use crate::settings::MountMode;
+use crate::{
+    cloud::Connection,
+    disk::{Disk, User},
+    drive::Drive,
+    settings::MountMode,
+};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 const AUTO_RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -105,14 +111,15 @@ fn ready_event(parent: u32) -> Vec<u16> {
     wide(format!("Local\\YadClient.BackgroundReady.{parent}"))
 }
 
-pub fn run(letter: char, reconnect: bool, parent: Option<u32>) -> Result<()> {
-    let _instance = crate::instance::Instance::profile()?.claim_console()?;
-    crate::drive::cleanup()?;
+pub fn run(provider: Provider, letter: char, reconnect: bool, parent: Option<u32>) -> Result<()> {
+    let _instance = crate::instance::Instance::profile(provider)?.claim_console()?;
+    crate::drive::cleanup_for(provider)?;
     let settings = Settings {
         letter,
-        ..Settings::load()?
+        ..Settings::load_for(provider)?
     };
     run_volume(
+        provider,
         settings,
         &AtomicBool::new(false),
         reconnect,
@@ -136,12 +143,18 @@ fn signal_ready(parent: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-pub fn open_desktop() -> Result<()> {
-    if crate::instance::Instance::profile()?.console_running()? {
-        return Err(Text::AppRunning.into());
+pub fn open_desktop(provider: Provider) -> Result<()> {
+    for cloud in Provider::ALL {
+        if crate::instance::Instance::profile(cloud)?.console_running()? {
+            return Err(Text::AppRunning.into());
+        }
     }
     let exe = std::env::current_exe()?.with_file_name("yadclient-gui.exe");
-    Command::new(exe).spawn()?;
+    let mut command = Command::new(exe);
+    if let Some(argument) = provider.module().command {
+        command.arg(argument);
+    }
+    command.spawn()?;
     Ok(())
 }
 
@@ -154,8 +167,12 @@ pub enum Progress {
 }
 
 fn storage() -> Result<PathBuf> {
+    storage_for(Provider::Yandex)
+}
+
+fn storage_for(provider: Provider) -> Result<PathBuf> {
     let data = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
-    Ok(fs::canonicalize(data)?.join("YadClient"))
+    Ok(provider.directory_in(&fs::canonicalize(data)?))
 }
 
 #[cfg(test)]
@@ -216,24 +233,26 @@ impl PreviousRoot {
 }
 
 pub fn run_desktop(
+    provider: Provider,
     settings: Settings,
     cancelled: &AtomicBool,
     ready: impl FnMut(),
     report: impl FnMut(Progress),
 ) -> Result<()> {
-    run_volume(settings, cancelled, true, None, ready, report)
+    run_volume(provider, settings, cancelled, true, None, ready, report)
 }
 
 fn run_volume(
-    mut settings: Settings,
+    provider: Provider,
+    settings: Settings,
     cancelled: &AtomicBool,
     reconnect: bool,
     parent: Option<u32>,
     mut ready: impl FnMut(),
     mut report: impl FnMut(Progress),
 ) -> Result<()> {
-    let storage = storage()?;
-    let disk = Disk::new(&credentials::read()?)?;
+    let storage = storage_for(provider)?;
+    let disk = (provider.module().session)()?;
     let stop = StopEvent::new(&storage, cancelled)?;
     if !crate::drive::available(settings.letter) {
         return Err(Text::DriveOccupied.into());
@@ -249,7 +268,7 @@ fn run_volume(
         report(Progress::Connecting);
         match disk.user() {
             Ok(user) => break user,
-            Err(e) if reconnect => {
+            Err(e) if reconnect && !matches!(e.downcast_ref::<Text>(), Some(Text::MailAccess)) => {
                 report(Progress::Retrying(e.to_string()));
                 if stop.wait(10) {
                     return Ok(());
@@ -258,14 +277,17 @@ fn run_volume(
             Err(e) => return Err(e),
         }
     };
-    if let Some(old) = &settings.previous {
+    if provider == Provider::Yandex
+        && let Some(old) = &settings.previous
+    {
         if old.account != user.uid {
             return Err(Text::FolderBelongsToOtherAccount.into());
         }
         let _lock = StopEvent::new(&old.path, cancelled)?;
         old.retire(&storage)?;
     }
-    if !settings.folder.as_os_str().is_empty()
+    if provider == Provider::Yandex
+        && !settings.folder.as_os_str().is_empty()
         && settings.folder.try_exists()?
         && cloud::installed_registration(&settings.folder)?
         && let Some(binding) = cloud::binding(&settings.folder)?
@@ -281,19 +303,21 @@ fn run_volume(
         let _lock = StopEvent::new(&old.path, cancelled)?;
         old.retire(&storage)?;
     }
-    settings.folder.clear();
-    settings.previous = None;
-    settings.drive_label = Some(DriveLabel {
-        account: user.uid.clone(),
-        label: user.drive_label().to_owned(),
-    });
-    settings.resume = true;
     let volume = crate::volume::Volume::new(disk, &user.uid, user.drive_label(), &storage)?;
     volume.serve(
         settings.letter,
         || stop.wait(1),
         || {
-            settings.save_in(&storage)?;
+            Settings::update(provider, |saved| {
+                saved.previous = None;
+                saved.folder.clear();
+                saved.letter = settings.letter;
+                saved.drive_label = Some(DriveLabel {
+                    account: user.uid.clone(),
+                    label: user.drive_label().to_owned(),
+                });
+                saved.resume = true;
+            })?;
             ready();
             Ok(())
         },
@@ -495,13 +519,13 @@ fn recover_detached(root: &Path, storage: &Path, account: &str) -> Result<String
     Ok(generation)
 }
 
-pub fn stop_volume() -> Result<()> {
-    let path = storage()?;
+pub fn stop_volume(provider: Provider) -> Result<()> {
+    let path = storage_for(provider)?;
     signal_stop(&path)
 }
 
-pub fn volume_status(language: Language) -> Result<()> {
-    let state = storage()?;
+pub fn volume_status(provider: Provider, language: Language) -> Result<()> {
+    let state = storage_for(provider)?;
     let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name(&state).as_ptr()) };
     let running = !raw.is_null();
     if running {
@@ -509,7 +533,7 @@ pub fn volume_status(language: Language) -> Result<()> {
     } else if io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32) {
         return Err(io::Error::last_os_error().into());
     }
-    let settings = Settings::load()?;
+    let settings = Settings::load_for(provider)?;
     let pending = match settings.drive_label {
         Some(user) => crate::volume::pending_count(&state, &user.account)?,
         None => 0,
@@ -699,13 +723,12 @@ impl Drop for Changes {
     }
 }
 
-pub fn background(letter: char) -> Result<()> {
-    let instance = crate::instance::Instance::profile()?;
+pub fn background(provider: Provider, letter: char) -> Result<()> {
+    let instance = crate::instance::Instance::profile(provider)?;
     if instance.running()? {
         return Err(Text::AppRunning.into());
     }
-    let state = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
-    let directory = Path::new(&state).join("YadClient");
+    let directory = provider.directory()?;
     fs::create_dir_all(&directory)?;
     let log_path = directory.join("client.log");
     let truncate = fs::metadata(&log_path).is_ok_and(|f| f.len() > 2 * 1024 * 1024);
@@ -721,7 +744,11 @@ pub fn background(letter: char) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     let ready = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    if let Some(argument) = provider.module().command {
+        command.arg(argument);
+    }
+    let child = command
         .arg("serve")
         .arg(format!("{letter}:"))
         .arg(pid.to_string())
@@ -739,32 +766,67 @@ pub fn background(letter: char) -> Result<()> {
     }
 }
 
-pub fn autostart(letter: Option<char>) -> Result<()> {
+pub fn autostart(provider: Provider, letter: Option<char>) -> Result<()> {
+    if gui_startup_enabled()? {
+        Settings::update(provider, |saved| {
+            saved.resume = letter.is_some();
+            if let Some(letter) = letter {
+                saved.letter = letter;
+            }
+        })?;
+        return Ok(());
+    }
     if let Some(letter) = letter {
-        let mut command = OsString::from("\"");
-        command.push(std::env::current_exe()?);
-        command.push(format!("\" background {letter}:"));
-        set_startup(Some(command))
+        let mut command = background_startup_prefix(provider)?;
+        command.push(format!("{letter}:"));
+        set_startup(provider, Some(command))
     } else {
-        cleanup_startup()
+        cleanup_startup(provider)
     }
 }
 
-fn set_startup(command: Option<OsString>) -> Result<()> {
+fn profile_argument(provider: Provider) -> String {
+    provider
+        .module()
+        .command
+        .map(|argument| format!(" {argument}"))
+        .unwrap_or_default()
+}
+
+fn background_startup_prefix(provider: Provider) -> Result<OsString> {
+    let mut command = OsString::from("\"");
+    command.push(std::env::current_exe()?.with_file_name("yadclient.exe"));
+    command.push(format!("\"{} background ", profile_argument(provider)));
+    Ok(command)
+}
+
+fn background_letter(provider: Provider, command: &std::ffi::OsStr) -> Result<Option<char>> {
+    let command = command.to_string_lossy().to_uppercase();
+    let prefix = background_startup_prefix(provider)?
+        .to_string_lossy()
+        .to_uppercase();
+    Ok(match command.strip_prefix(&prefix).map(str::as_bytes) {
+        Some(&[letter @ b'D'..=b'Z', b':']) => Some(char::from(letter)),
+        _ => None,
+    })
+}
+
+fn set_startup(provider: Provider, command: Option<OsString>) -> Result<()> {
+    let name = wide(format!("YadClient{}", provider.suffix()));
     let result = if let Some(command) = &command {
         let value = wide(command);
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 AUTO_RUN,
-                w!("YadClient"),
+                name.as_ptr(),
                 REG_SZ,
                 value.as_ptr().cast(),
                 (value.len() * 2) as u32,
             )
         }
     } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, AUTO_RUN, w!("YadClient")) }
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, AUTO_RUN, name.as_ptr()) }
     };
     if result != ERROR_SUCCESS && !(command.is_none() && result == ERROR_FILE_NOT_FOUND) {
         return Err(io::Error::from_raw_os_error(result as i32).into());
@@ -772,7 +834,7 @@ fn set_startup(command: Option<OsString>) -> Result<()> {
     Ok(())
 }
 
-fn startup_command() -> Result<Option<OsString>> {
+fn startup_command(provider: Provider) -> Result<Option<OsString>> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0u16; 32768];
     let mut size = (buffer.len() * 2) as u32;
@@ -780,7 +842,7 @@ fn startup_command() -> Result<Option<OsString>> {
         RegGetValueW(
             HKEY_CURRENT_USER,
             AUTO_RUN,
-            w!("YadClient"),
+            wide(format!("YadClient{}", provider.suffix())).as_ptr(),
             RRF_RT_REG_SZ,
             ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
@@ -808,31 +870,36 @@ fn gui_startup_command() -> Result<OsString> {
 }
 
 pub fn gui_startup_enabled() -> Result<bool> {
-    Ok(startup_command()?.as_ref() == Some(&gui_startup_command()?))
+    Ok(startup_command(Provider::Yandex)?.as_ref() == Some(&gui_startup_command()?))
 }
 
 pub fn gui_startup(enable: bool) -> Result<()> {
-    if enable {
-        set_startup(Some(gui_startup_command()?))
-    } else {
-        cleanup_startup()
+    if !enable {
+        return cleanup_startup(Provider::Yandex);
     }
+    // Переносим буквы из прежнего консольного автозапуска в общее окно.
+    for provider in Provider::ALL {
+        if let Some(command) = startup_command(provider)?
+            && let Some(letter) = background_letter(provider, &command)?
+        {
+            Settings::update(provider, |saved| {
+                saved.letter = letter;
+                saved.resume = true;
+            })?;
+        }
+    }
+    set_startup(Provider::Yandex, Some(gui_startup_command()?))?;
+    cleanup_startup(Provider::Mail)
 }
 
-fn cleanup_startup() -> Result<()> {
-    let Some(command) = startup_command()? else {
+fn cleanup_startup(provider: Provider) -> Result<()> {
+    let Some(command) = startup_command(provider)? else {
         return Ok(());
     };
-    let exe = std::env::current_exe()?;
-    let command = command.to_string_lossy().to_uppercase();
-    for (name, args) in [
-        ("yadclient-gui.exe", " --startup"),
-        ("yadclient.exe", " background "),
-    ] {
-        let prefix = format!("\"{}\"{args}", exe.with_file_name(name).display()).to_uppercase();
-        if command == prefix || (name == "yadclient.exe" && command.starts_with(&prefix)) {
-            return set_startup(None);
-        }
+    if background_letter(provider, &command)?.is_some()
+        || (provider == Provider::Yandex && command == gui_startup_command()?)
+    {
+        return set_startup(provider, None);
     }
     Ok(())
 }
@@ -856,6 +923,9 @@ pub fn uninstall_cleanup() -> Result<()> {
             eprintln!("Preserving sync root during uninstall: {error}");
         }
     }
-    crate::drive::cleanup()?;
-    cleanup_startup()
+    for provider in Provider::ALL {
+        crate::drive::cleanup_for(provider)?;
+        cleanup_startup(provider)?;
+    }
+    Ok(())
 }

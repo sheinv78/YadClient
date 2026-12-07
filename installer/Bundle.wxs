@@ -3,26 +3,32 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Bundle Name="YadClient" Manufacturer="Vladimir Shein" Version="$(ProductVersion)"
           UpgradeCode="F079CD24-1173-401B-9D24-40DB3297C4AF" IconSourceFile="assets/yadclient.ico">
+    <?if $(BundleCulture) = ru-RU ?>
+    <Variable Name="SetupHeading" Value="Облачные диски в Проводнике" />
+    <Variable Name="SetupSummary" Value="Подключайте Яндекс Диск и Облако Mail.ru в одном окне. Для Облака Mail.ru по умолчанию выбрана буква O:." />
+    <?else?>
+    <Variable Name="SetupHeading" Value="Cloud drives in File Explorer" />
+    <Variable Name="SetupSummary" Value="Connect Yandex Disk and Mail.ru Cloud in one window. Mail.ru Cloud uses drive O: by default." />
+    <?endif?>
     <BootstrapperApplication>
       <?if $(BundleCulture) = ru-RU ?>
-      <bal:WixStandardBootstrapperApplication LocalizationFile="installer/bundle.ru-RU.wxl" Theme="hyperlinkLicense" ThemeFile="$(BundleTheme)" LogoFile="assets/yadclient.png"
+      <bal:WixStandardBootstrapperApplication LocalizationFile="installer/bundle.ru-RU.wxl" Theme="hyperlinkLicense" ThemeFile="installer/theme.xml" LogoFile="assets/yadclient.png"
           LicenseUrl="https://github.com/sheinv78/YadClient/blob/main/LICENSE"
           LaunchTarget="[LocalAppDataFolder]Programs\YadClient\yadclient-gui.exe"
           SuppressOptionsUI="yes" ShowVersion="yes" />
       <?else?>
-      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LogoFile="assets/yadclient.png"
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" ThemeFile="installer/theme.xml" LogoFile="assets/yadclient.png"
           LicenseUrl="https://github.com/sheinv78/YadClient/blob/main/LICENSE"
           LaunchTarget="[LocalAppDataFolder]Programs\YadClient\yadclient-gui.exe"
           SuppressOptionsUI="yes" ShowVersion="yes" />
       <?endif?>
     </BootstrapperApplication>
-    <util:RegistrySearch Id="LegacyDriver" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WinFsp"
-                         Value="ImagePath" Variable="LegacyImage" Result="value" Bitness="always64" />
-    <util:RegistrySearch Id="ModernRuntime" Root="HKLM" Key="SOFTWARE\WinFsp" Value="SxsDir"
-                         Variable="SxsInstalled" Result="exists" Bitness="always32" />
+    <!-- Код продукта соответствует подписанному MSI, проверенному в winfsp.ps1. -->
+    <util:ProductSearch Id="InstalledWinFsp" ProductCode="{6C5B526B-1884-4388-B46B-5349A211BDD4}"
+                        Variable="InstalledWinFspVersion" Result="version" />
     <Chain>
       <MsiPackage Id="WinFsp" SourceFile="$(WinFspMsi)" Compressed="yes" Permanent="yes" Visible="yes"
-                  InstallCondition='NOT SxsInstalled AND NOT (LegacyImage ~&gt;&lt; "disko\winfsp_x64.sys")' />
+                  InstallCondition="NOT InstalledWinFspVersion OR InstalledWinFspVersion &lt; v2.2.26323" />
       <MsiPackage Id="Client" SourceFile="$(ClientMsi)" Compressed="yes" ForcePerMachine="no" />
     </Chain>
   </Bundle>

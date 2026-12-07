@@ -1,4 +1,4 @@
-use crate::{Result, disk::Resource, journal};
+use crate::{Result, journal, provider::Resource};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},

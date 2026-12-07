@@ -1,4 +1,4 @@
-use crate::{Result, i18n::Language, journal};
+use crate::{Provider, Result, i18n::Language, journal};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
 
@@ -13,10 +13,6 @@ pub enum MountMode {
 
 fn empty_path(p: &std::path::Path) -> bool {
     p.as_os_str().is_empty()
-}
-
-fn default_letter() -> char {
-    'Y'
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,7 +38,7 @@ pub struct Settings {
     #[cfg(test)]
     #[serde(default, skip_serializing)]
     pub mode: MountMode,
-    #[serde(default = "default_letter")]
+    #[serde(default)]
     pub letter: char,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<PreviousRoot>,
@@ -51,24 +47,30 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn file() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?)
-                .join("YadClient")
-                .join("desktop.json"),
-        )
+    pub fn load() -> Result<Self> {
+        Self::load_for(Provider::Yandex)
     }
 
-    pub fn load() -> Result<Self> {
-        match fs::File::open(Self::file()?) {
-            Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
+    pub fn load_for(provider: Provider) -> Result<Self> {
+        match fs::File::open(provider.directory()?.join("desktop.json")) {
+            Ok(file) => {
+                let mut settings: Self = serde_json::from_reader(io::BufReader::new(file))?;
+                if settings.letter == '\0' {
+                    settings.letter = provider.module().default_letter;
+                }
+                Ok(settings)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
                 folder: PathBuf::new(),
                 resume: false,
                 language: None,
                 #[cfg(test)]
                 mode: MountMode::Drive,
-                letter: crate::drive::preferred(),
+                letter: if provider == Provider::Mail {
+                    provider.module().default_letter
+                } else {
+                    crate::drive::preferred()
+                },
                 previous: None,
                 drive_label: None,
             }),
@@ -76,8 +78,21 @@ impl Settings {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        self.save_in(Self::file()?.parent().unwrap())
+    pub fn update(provider: Provider, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let directory = provider.directory()?;
+        fs::create_dir_all(&directory)?;
+        // Окно и консоль могут одновременно менять разные поля одного профиля.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("desktop.lock"))?;
+        lock.lock()?;
+        let mut settings = Self::load_for(provider)?;
+        change(&mut settings);
+        settings.save_in(&directory)?;
+        Ok(settings)
     }
 
     pub fn save_in(&self, directory: &std::path::Path) -> Result<()> {

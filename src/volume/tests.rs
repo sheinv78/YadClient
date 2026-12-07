@@ -3,6 +3,12 @@ use crate::tests::{
     TestRoot,
     fixture::{FILE, LEAF, Server},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+fn requires_recall(volume: &Volume, node: &Node) -> bool {
+    volume.info(&node.lock().unwrap()).unwrap().attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        != 0
+}
 
 #[test]
 fn familiar_folders_open_after_reconnect_and_refresh_without_leaking_between_accounts() -> Result<()>
@@ -25,7 +31,7 @@ fn familiar_folders_open_after_reconnect_and_refresh_without_leaking_between_acc
     assert!(stale.lock().unwrap().restored);
     assert_eq!(server.state.lock().unwrap().requests, before);
     assert_eq!(
-        stale.lock().unwrap().verify_restored(&volume.disk),
+        stale.lock().unwrap().verify_restored(volume.disk.as_ref()),
         Err(STATUS_FILE_INVALID)
     );
     for _ in 0..2 {
@@ -46,45 +52,74 @@ fn familiar_folders_open_after_reconnect_and_refresh_without_leaking_between_acc
 }
 
 #[test]
-fn explorer_defers_remote_mp3_properties_until_the_track_is_cached() -> Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+fn recall_tracks_local_availability_and_remote_version() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();
     {
         let mut state = server.state.lock().unwrap();
         state
             .files
-            .insert("disk:/track.MP3".into(), Some(vec![42; 600_000]));
-        state
-            .files
-            .insert("disk:/cover.jpg".into(), Some(vec![7; 10]));
+            .insert("disk:/sample".into(), Some(vec![42; 600_000]));
+        state.files.insert("disk:/empty".into(), Some(Vec::new()));
     }
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let path = Path::new("track.MP3");
+    let path = Path::new("sample");
     let node = volume.lookup(path).unwrap();
-    let recalls = |node: &Node| {
-        volume.info(&node.lock().unwrap()).unwrap().attributes
-            & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-            != 0
-    };
+    let recalls = |node: &Node| requires_recall(&volume, node);
     assert!(recalls(&node));
-    assert!(!recalls(&volume.lookup(Path::new("cover.jpg")).unwrap()));
+    assert!(!recalls(&volume.lookup(Path::new("empty")).unwrap()));
+    assert!(!recalls(&volume.lookup(Path::new("")).unwrap()));
     assert_eq!(server.state.lock().unwrap().downloads, 0);
     let mut byte = [0];
     assert_eq!(volume.read(&node, 0, &mut byte), Ok(1));
     assert!(recalls(&node));
     assert_eq!(volume.read(&node, 599_999, &mut byte), Ok(1));
     assert_eq!(byte, [42]);
+    assert!(recalls(&node));
+    assert_eq!(volume.read(&node, 70_000, &mut byte), Ok(1));
     assert!(!recalls(&node));
-    assert!(volume.audio_updates.lock().unwrap().contains_key(path));
+    assert!(volume.recall_updates.lock().unwrap().contains_key(path));
     server
         .state
         .lock()
         .unwrap()
         .files
-        .insert("disk:/track.MP3".into(), Some(vec![43; 600_000]));
+        .insert("disk:/sample".into(), Some(vec![43; 600_000]));
     volume.namespace.lock().unwrap().invalidate("");
     assert!(recalls(&volume.lookup(path).unwrap()));
+    // Одна дата изменения не позволяет безопасно переиспользовать сохранённые данные.
+    {
+        let mut entry = node.lock().unwrap();
+        entry.resource.md5 = None;
+        entry.resource.revision = None;
+        entry.resource.etag = None;
+    }
+    assert!(recalls(&node));
+    assert_eq!(volume.resize(&node, 0, false), Ok(()));
+    assert_eq!(volume.write(&node, 0, b"local", false, false), Ok(5));
+    assert!(!recalls(&node));
+    Ok(())
+}
+
+#[test]
+fn remote_photos_need_every_block_before_explorer_can_read_properties_locally() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/large.jpg".into(), Some(vec![9; 600_000]));
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let node = volume.lookup(Path::new("large.jpg")).unwrap();
+    assert!(requires_recall(&volume, &node));
+    let mut buffer = [0];
+    assert_eq!(volume.read(&node, 0, &mut buffer), Ok(1));
+    assert_eq!(volume.read(&node, 599_999, &mut buffer), Ok(1));
+    assert!(requires_recall(&volume, &node));
+    assert_eq!(volume.read(&node, 70_000, &mut buffer), Ok(1));
+    assert!(!requires_recall(&volume, &node));
     Ok(())
 }
 
@@ -193,7 +228,7 @@ fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> 
         assert_eq!(volume.read(&file, offset as i64, &mut out), Ok(4096));
         assert_eq!(&out, &expected[offset..offset + out.len()]);
     }
-    assert_eq!(server.state.lock().unwrap().requests - before, 3);
+    assert_eq!(server.state.lock().unwrap().requests - before, 6);
 
     // Блок с неверным Content-Range нельзя оставить в кэше после ошибки.
     let mut crossing = [0; 32];

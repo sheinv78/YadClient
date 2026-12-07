@@ -35,32 +35,14 @@ try {
     & "$PSScriptRoot/package.ps1" -Version $version -Culture ru-RU -Binaries $binaries -OutputFile $msi
     $english = Join-Path $output "YadClient-$version-x64-en-US.msi"
     & "$PSScriptRoot/package.ps1" -Version $version -Culture en-US -Binaries $binaries -OutputFile $english
-    $themeDir = Join-Path $output 'bundle/localized-theme'
-    $theme = Join-Path $themeDir 'thm.xml'
     foreach ($packagePath in $english, $msi) {
         $setup = [IO.Path]::ChangeExtension($packagePath, '.exe')
         $culture = if ($packagePath -eq $msi) { "ru-RU" } else { "en-US" }
-        if ($culture -eq 'ru-RU') {
-            # При 96 DPI WiX 5 может оставить исходную ширину из темы. Вносим
-            # размеры из перевода непосредственно в тему той же версии WiX.
-            $englishSetup = [IO.Path]::ChangeExtension($english, '.exe')
-            dotnet wix burn extract $englishSetup -oba $themeDir -o "$themeDir/packages"
-            if ($LASTEXITCODE -ne 0) { throw 'Could not extract the standard installer theme.' }
-            $layout = [xml](Get-Content -Raw -LiteralPath $theme)
-            $russian = [xml](Get-Content -Raw -LiteralPath "$PSScriptRoot/bundle.ru-RU.wxl")
-            foreach ($override in $russian.WixLocalization.UI) {
-                $buttons = @($layout.Theme.Window.Page.Button | Where-Object Name -eq $override.Control)
-                if ($buttons.Count -ne 1) { throw "Missing or ambiguous theme button: $($override.Control)" }
-                $buttons[0].SetAttribute('Width', $override.Width)
-            }
-            $layout.Save($theme)
-        }
         $response = Join-Path $output 'bundle-build.rsp'
         @(
             '-ext WixToolset.BootstrapperApplications.wixext/5.0.2'
             '-ext WixToolset.Util.wixext/5.0.2'
             "-d BundleCulture=$culture"
-            "-d `"BundleTheme=$theme`""
             "-d ProductVersion=$version"
             "-d `"ClientMsi=$packagePath`""
             "-d `"WinFspMsi=$($winfsp.Msi)`""

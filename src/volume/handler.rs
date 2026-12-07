@@ -30,9 +30,12 @@ impl Volume {
         Ok(FileInfo {
             attributes: if e.is_dir() {
                 FILE_ATTRIBUTE_DIRECTORY
-            } else if e.remote_audio()
+            } else if e.pending.is_none()
                 && size > 0
-                && !self.reads.contains_entire_mp3(&e.resource.identity(), size)
+                && (!e.resource.versioned()
+                    || !self
+                        .reads
+                        .contains_entire_file(&e.resource.identity(), size))
             {
                 FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
             } else {
@@ -57,17 +60,15 @@ impl Volume {
         if e.key.as_os_str().is_empty() {
             return Err(STATUS_ACCESS_DENIED);
         }
-        e.verify_restored(&self.disk)?;
+        e.verify_restored(self.disk.as_ref())?;
         let remote = &e.resource;
         if e.is_dir() {
             if !self.disk.list(&remote.path).map_err(status)?.is_empty() {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY);
             }
         }
-        if e.is_dir() || remote.md5.is_some() || e.pending.is_none() {
-            self.disk
-                .trash(&remote.path, remote.md5.as_deref())
-                .map_err(status)?;
+        if e.is_dir() || remote.versioned() || !remote.modified.is_empty() || e.pending.is_none() {
+            self.disk.remove(remote).map_err(status)?;
         }
         if let Some(p) = &e.pending {
             p.retire(&self.spool).map_err(status)?;
@@ -101,7 +102,7 @@ impl Volume {
                 if !parent.is_dir() {
                     return Err(STATUS_NOT_A_DIRECTORY);
                 }
-                parent.verify_restored(&self.disk)?;
+                parent.verify_restored(self.disk.as_ref())?;
                 let leaf = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -154,18 +155,22 @@ impl Volume {
                 .map_err(|e| status(e.into()))?;
         } else {
             let id = e.resource.identity();
-            let versioned = e.resource.md5.as_ref().is_some_and(|s| !s.is_empty())
-                || e.resource.revision.is_some();
-            let unavailable_audio =
-                e.remote_audio() && versioned && !self.reads.contains_entire_mp3(&id, length);
+            let versioned = e.resource.versioned();
             drop(e);
             if versioned && !id.version.is_empty() {
+                let was_cached = self.reads.contains_entire_file(&id, length);
                 self.reads
-                    .read(&self.disk, &id, length, offset as u64, &mut out[..count])
+                    .read(
+                        self.disk.as_ref(),
+                        &id,
+                        length,
+                        offset as u64,
+                        &mut out[..count],
+                    )
                     .map_err(status)?;
-                if unavailable_audio && self.reads.contains_entire_mp3(&id, length) {
+                if !was_cached && self.reads.contains_entire_file(&id, length) {
                     let path = node.lock().unwrap().key.clone();
-                    self.audio_updates
+                    self.recall_updates
                         .lock()
                         .unwrap()
                         .entry(path)
@@ -258,7 +263,7 @@ impl Volume {
             .ok_or(STATUS_OBJECT_NAME_INVALID)?;
         let target = {
             let mut parent = parent.lock().unwrap();
-            parent.verify_restored(&self.disk)?;
+            parent.verify_restored(self.disk.as_ref())?;
             format!("{}/{}", parent.resource.path.trim_end_matches('/'), leaf)
         };
         let previous = match ns.lookup(&dest) {
@@ -268,7 +273,7 @@ impl Volume {
         };
         let old = {
             let mut entry = node.lock().unwrap();
-            entry.verify_restored(&self.disk)?;
+            entry.verify_restored(self.disk.as_ref())?;
             entry.key.clone()
         };
         if old.as_os_str().is_empty() || (dest.starts_with(&old) && dest != old) {
@@ -287,8 +292,7 @@ impl Volume {
             other.publish(self).map_err(status)?;
             let current = self.disk.resource(&target).map_err(status)?;
             if other.deleted
-                || current.as_ref().and_then(|item| item.md5.as_ref())
-                    != other.resource.md5.as_ref()
+                || !current.is_some_and(|item| item.identity() == other.resource.identity())
             {
                 return Err(STATUS_FILE_INVALID);
             }
@@ -306,16 +310,17 @@ impl Volume {
                 return Err(STATUS_FILE_INVALID);
             }
         }
-        let from = node.lock().unwrap().resource.path.clone();
-        if from != target {
+        let source = node.lock().unwrap().resource.clone();
+        let from = &source.path;
+        if *from != target {
             // Windows может разрешить замену даже для свободного имени. В этом случае
             // защищаем файл, который успели создать в облаке после чтения каталога.
-            let replace_existing = replace
-                && previous
-                    .as_ref()
-                    .is_some_and(|other| !Arc::ptr_eq(other, node));
+            let replaced = previous
+                .as_ref()
+                .filter(|other| replace && !Arc::ptr_eq(other, node))
+                .map(|other| other.lock().unwrap().resource.clone());
             self.disk
-                .rename(&from, &target, replace_existing)
+                .rename_entry(&source, &target, replaced.as_ref())
                 .map_err(status)?;
         }
         if let Some(other) = previous

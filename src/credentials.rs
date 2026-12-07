@@ -1,3 +1,4 @@
+use crate::provider::CloudStorage;
 mod callback;
 pub use callback::BrowserLogin;
 
@@ -21,6 +22,8 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::core::w;
 
 const TARGET: *const u16 = w!("YadClient/YandexDisk");
+const MAIL_TARGET: *const u16 = w!("YadClient/MailCloud");
+pub const MAIL_PASSWORD_URL: &str = "https://account.mail.ru/user/2-step-auth/passwords";
 const SCREEN_REDIRECT: &str = "https://oauth.yandex.ru/verification_code";
 
 pub fn project_client_id() -> Option<String> {
@@ -49,7 +52,7 @@ pub fn uses_browser_callback() -> Result<bool> {
 #[test]
 fn pkce_matches_rfc_7636_example() {
     assert_eq!(
-        challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),
+        sha256_base64url("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap(),
         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     );
 }
@@ -78,7 +81,10 @@ fn each_sign_in_uses_the_project_id_and_its_own_pkce_challenge() {
     assert_eq!(query["client_id"], "fixtureclient");
     assert_eq!(query["response_type"], "code");
     assert_eq!(query["code_challenge_method"], "S256");
-    assert_eq!(query["code_challenge"], challenge(&first.verifier).unwrap());
+    assert_eq!(
+        query["code_challenge"],
+        sha256_base64url(&first.verifier).unwrap()
+    );
     assert_ne!(first.verifier, second.verifier);
     assert!(!query.contains_key("client_secret"));
 }
@@ -114,21 +120,21 @@ fn input(label: &str) -> Result<String> {
     Ok(token.trim().to_owned())
 }
 
-fn challenge(verifier: &str) -> Result<String> {
+pub(crate) fn sha256_base64url(value: &str) -> Result<String> {
     let mut digest = [0; 32];
     let status = unsafe {
         BCryptHash(
             BCRYPT_SHA256_ALG_HANDLE,
             ptr::null(),
             0,
-            verifier.as_ptr(),
-            verifier.len() as u32,
+            value.as_ptr(),
+            value.len().try_into()?,
             digest.as_mut_ptr(),
             32,
         )
     };
     if status < 0 {
-        return Err(format!("PKCE hash error 0x{status:08X}").into());
+        return Err(format!("SHA-256 hash error 0x{status:08X}").into());
     }
     Ok(URL_SAFE_NO_PAD.encode(digest))
 }
@@ -159,7 +165,7 @@ fn authorization_with_redirect(id: &str, redirect: &str) -> Result<Authorization
             "cloud_api:disk.read cloud_api:disk.write cloud_api:disk.info",
         ),
         ("code_challenge_method", "S256"),
-        ("code_challenge", &challenge(&verifier)?),
+        ("code_challenge", &sha256_base64url(&verifier)?),
     ]);
     Ok(Authorization {
         url,
@@ -246,12 +252,34 @@ pub fn save(token: &str) -> Result<()> {
         "disk:/.yadclient-check-{}",
         crate::journal::unique_id()?
     ))?;
+    write_secret(TARGET, "", token)
+}
+
+pub fn password_login(
+    auth: &crate::provider::PasswordLogin,
+    email: &str,
+    language: Language,
+) -> Result<()> {
+    let password = input(language.text(Text::MailPassword))?;
+    (auth.save)(email, &password)?;
+    println!("{}", language.text(Text::MailSaved));
+    Ok(())
+}
+
+pub fn save_mail(email: &str, password: &str) -> Result<()> {
+    crate::mail::MailDisk::new(email, password)?.user()?;
+    write_secret(MAIL_TARGET, email.trim(), password)
+}
+
+fn write_secret(target: *const u16, user: &str, secret: &str) -> Result<()> {
+    let name = wide(user);
     let mut credential: CREDENTIALW = unsafe { mem::zeroed() };
     credential.Type = CRED_TYPE_GENERIC;
-    credential.TargetName = TARGET.cast_mut();
+    credential.TargetName = target.cast_mut();
+    credential.UserName = name.as_ptr().cast_mut();
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    credential.CredentialBlob = token.as_ptr().cast_mut();
-    credential.CredentialBlobSize = token.len().try_into()?;
+    credential.CredentialBlob = secret.as_ptr().cast_mut();
+    credential.CredentialBlobSize = secret.len().try_into()?;
     if unsafe { CredWriteW(&credential, 0) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -262,23 +290,38 @@ pub fn read() -> Result<String> {
     if let Ok(token) = std::env::var("YADISK_TOKEN") {
         return Ok(token.trim().to_owned());
     }
+    read_secret(TARGET, Text::LoginNeeded).map(|(_, secret)| secret)
+}
+
+pub fn read_mail() -> Result<(String, String)> {
+    read_secret(MAIL_TARGET, Text::MailLoginNeeded)
+}
+
+fn read_secret(target: *const u16, missing: Text) -> Result<(String, String)> {
     let mut credential = ptr::null_mut();
-    if unsafe { CredReadW(TARGET, CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+    if unsafe { CredReadW(target, CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
-            Err(Text::LoginNeeded.into())
+            Err(missing.into())
         } else {
             Err(error.into())
         };
     }
     let saved = unsafe { &*credential };
     let token = if saved.CredentialBlobSize == 0 {
-        Err("Stored token is empty".into())
+        Err("Stored credential is empty".into())
     } else {
         let data = unsafe {
             slice::from_raw_parts(saved.CredentialBlob, saved.CredentialBlobSize as usize)
         };
-        str::from_utf8(data).map(str::to_owned).map_err(Into::into)
+        let user = if saved.UserName.is_null() {
+            String::new()
+        } else {
+            unsafe { widestring::U16CStr::from_ptr_str(saved.UserName).to_string_lossy() }
+        };
+        str::from_utf8(data)
+            .map(|secret| (user, secret.to_owned()))
+            .map_err(Into::into)
     };
     unsafe {
         CredFree(credential.cast());
@@ -286,8 +329,12 @@ pub fn read() -> Result<String> {
     token
 }
 
-pub fn logout() -> Result<()> {
-    if unsafe { CredDeleteW(TARGET, CRED_TYPE_GENERIC, 0) } == 0 {
+pub fn logout(provider: crate::Provider) -> Result<()> {
+    let target = match provider {
+        crate::Provider::Yandex => TARGET,
+        crate::Provider::Mail => MAIL_TARGET,
+    };
+    if unsafe { CredDeleteW(target, CRED_TYPE_GENERIC, 0) } == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
             return Err(error.into());

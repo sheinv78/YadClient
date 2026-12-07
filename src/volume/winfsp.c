@@ -181,7 +181,7 @@ NTSTATUS yad_mount(void *volume, WCHAR letter, PCWSTR label, UINT32 serial, FSP_
 void yad_unmount(FSP_FILE_SYSTEM *fs) {
     MountData *mount = data(fs);
     /* Драйвер 1.6 принимает первоначальную команду завершения диспетчера. */
-    if (!NT_SUCCESS(FspFsctlStop0(fs->VolumeHandle)))
+    if (!*FspSxsIdent() && !NT_SUCCESS(FspFsctlStop0(fs->VolumeHandle)))
         FspFsctlStop(fs->VolumeHandle);
     FspFileSystemStopDispatcher(fs);
     FspFileSystemDelete(fs);

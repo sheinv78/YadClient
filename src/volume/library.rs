@@ -1,6 +1,7 @@
 use crate::{Result, journal, wide};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,18 +133,62 @@ fn prepare(cache: &Path, dest: &Path) -> Result<()> {
     result
 }
 
+fn installed_runtime() -> Result<Option<PathBuf>> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::*,
+    };
+    use windows_sys::core::w;
+    let mut buffer = vec![0u16; 32768];
+    let mut bytes = (buffer.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\WinFsp"),
+            w!("SxsDir"),
+            RRF_SUBKEY_WOW6432KEY | RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc as i32).into());
+    }
+    let end = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or("Invalid WinFsp installation directory")?;
+    let directory = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+    if !directory.is_absolute() {
+        return Err("Invalid WinFsp installation directory".into());
+    }
+    Ok(Some(directory.join("bin").join(DLL)))
+}
+
 pub(super) fn load() -> Result<()> {
     let mut loaded = LOADED.lock().unwrap();
     if *loaded {
         return Ok(());
     }
-    let cache = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing user profile")?)
-        .join("YadClient/runtime")
-        .join(VERSION);
-    let dll = cache.join(DLL);
-    if verified(&dll).is_err() {
-        prepare(&cache, &dll)?;
-    }
+    // По каталогу SxS библиотека находит парный драйвер, даже если у Диск-О есть свой WinFsp.
+    let dll = match installed_runtime()? {
+        Some(path) => path,
+        None => {
+            let cache =
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing user profile")?)
+                    .join("YadClient/runtime")
+                    .join(VERSION);
+            let dll = cache.join(DLL);
+            if verified(&dll).is_err() {
+                prepare(&cache, &dll)?;
+            }
+            dll
+        }
+    };
     let _verified = verified(&dll)?;
     let module = unsafe {
         LoadLibraryExW(
@@ -162,6 +207,26 @@ pub(super) fn load() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed side-by-side WinFsp driver"]
+    fn installed_library_selects_its_matching_driver() -> Result<()> {
+        unsafe extern "system" {
+            fn FspSxsIdent() -> *const u16;
+        }
+        let dll = installed_runtime()?.ok_or("Missing side-by-side WinFsp installation")?;
+        let expected = dll
+            .ancestors()
+            .nth(2)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("sxs."))
+            .ok_or("Invalid WinFsp side-by-side directory")?;
+        load()?;
+        let actual = unsafe { widestring::U16CStr::from_ptr_str(FspSxsIdent()) }.to_string()?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the original WinFsp package in YADCLIENT_TEST_MSI"]

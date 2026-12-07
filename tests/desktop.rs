@@ -4,7 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, mem, ptr, thread};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::UI::Controls::EM_GETPASSWORDCHAR;
+use windows_sys::Win32::UI::Controls::{EM_GETPASSWORDCHAR, TCM_GETCURSEL, TCM_GETITEMCOUNT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::w;
 
@@ -117,6 +118,88 @@ fn title(window: HWND) -> String {
 
 const TITLE_RU: &str = concat!("YadClient — Яндекс Диск (", env!("CARGO_PKG_VERSION"), ")");
 const TITLE_EN: &str = concat!("YadClient — Yandex Disk (", env!("CARGO_PKG_VERSION"), ")");
+
+#[test]
+#[ignore = "opens a temporary Windows dialog and notification icon"]
+fn one_window_switches_clouds_and_keeps_each_login_and_drive_letter() -> io::Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let profile =
+        std::env::temp_dir().join(format!("yadclient-clouds-{}-{unique}", std::process::id()));
+    let config = profile.join("YadClient");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("desktop.json"),
+        r#"{"resume":false,"letter":"P","language":"en"}"#,
+    )?;
+    let mut app = launch(&profile, None)?;
+    let mut window = ptr::null_mut();
+    wait(
+        || {
+            window = find_window(app.0.id());
+            !window.is_null()
+                && title(window) == TITLE_EN
+                && unsafe { SendDlgItemMessageW(window, 1026, TCM_GETITEMCOUNT, 0, 0) } == 2
+        },
+        "central cloud selector",
+    );
+    let select = |key| unsafe {
+        SendDlgItemMessageW(window, 1026, WM_KEYDOWN, key as usize, 0);
+    };
+    assert_eq!(field(window, 1017), "P:");
+    select(VK_RIGHT);
+    wait(
+        || title(window).starts_with("YadClient — Mail.ru Cloud"),
+        "Mail in the same window",
+    );
+    if unsafe { IsWindowVisible(GetDlgItem(window, 1028)) } == 0 {
+        unsafe {
+            SendDlgItemMessageW(window, 1007, BM_CLICK, 0, 0);
+        }
+    }
+    wait(
+        || field(window, 1003) == "App password",
+        "Mail password field",
+    );
+    assert_ne!(
+        unsafe { SendDlgItemMessageW(window, 1004, EM_GETPASSWORDCHAR, 0, 0) },
+        0
+    );
+    assert_eq!(field(window, 1017), "O:");
+    assert_eq!(field(window, 1006), "Create password in Mail…");
+    assert!(field(window, 1029).contains("access to Cloud"));
+    unsafe {
+        SendDlgItemMessageW(
+            window,
+            1028,
+            WM_SETTEXT,
+            0,
+            w!("fixture@example.org") as isize,
+        );
+    }
+    select(VK_LEFT);
+    wait(|| title(window) == TITLE_EN, "Yandex selection restored");
+    assert_eq!(field(window, 1017), "P:");
+    assert_eq!(field(window, 1004), "");
+    let status = Command::new(env!("CARGO_BIN_EXE_yadclient-gui"))
+        .arg("mail")
+        .env("LOCALAPPDATA", &profile)
+        .env("USERPROFILE", &profile)
+        .status()?;
+    assert!(status.success());
+    wait(
+        || unsafe { SendDlgItemMessageW(window, 1026, TCM_GETCURSEL, 0, 0) } == 1 && title(window).starts_with("YadClient — Mail.ru Cloud"),
+        "Mail shortcut activates the existing window",
+    );
+    assert_eq!(field(window, 1028), "fixture@example.org");
+    unsafe {
+        PostMessageW(window, WM_APP + 1, 1012, 0);
+    }
+    assert!(app.0.wait()?.success());
+    fs::remove_dir_all(profile)
+}
 
 #[test]
 fn explorer_can_extract_the_icon_from_both_executables() {

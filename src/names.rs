@@ -1,4 +1,4 @@
-use crate::disk::Resource;
+use crate::provider::Resource;
 use std::collections::HashMap;
 
 // Допустимые в NTFS имена остаются читаемыми. Совпадения разрешаются в пределах каталога.

@@ -1,3 +1,4 @@
+use crate::provider::CloudStorage;
 pub(crate) mod fixture;
 
 use super::*;
@@ -1037,7 +1038,7 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
     disconnected.set_label("updated-login")?;
     check_explorer_drive(letter, "updated-login");
     std::mem::forget(disconnected);
-    drive::cleanup()?;
+    drive::cleanup_for(Provider::Yandex)?;
     assert!(drive::available(letter));
     let name = format!("{letter}:");
     assert!(
@@ -1048,7 +1049,7 @@ fn desktop_mounts_files_on_demand_and_switches_only_clean_roots() -> Result<()> 
             .success()
     );
     let refused = drive::Drive::mount(letter, &first.0, "test-occupied").is_err();
-    let cleanup = drive::cleanup();
+    let cleanup = drive::cleanup_for(Provider::Yandex);
     let preserved = cloud::location_id(&alias);
     assert!(
         Command::new("subst")

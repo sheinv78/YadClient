@@ -77,10 +77,11 @@ pub fn available(letter: char) -> bool {
 }
 
 pub fn preferred() -> char {
-    std::iter::once('Y')
+    let first = crate::Provider::Yandex.module().default_letter;
+    std::iter::once(first)
         .chain(('D'..='Z').rev())
         .find(|&letter| available(letter))
-        .unwrap_or('Y')
+        .unwrap_or(first)
 }
 
 fn owner() -> Result<String> {
@@ -103,10 +104,10 @@ pub(crate) struct Decoration {
     owner: String,
 }
 impl Decoration {
-    pub fn new(letter: char, label: &str) -> Result<Self> {
+    pub fn new(letter: char, label: &str, provider: crate::Provider) -> Result<Self> {
         let decoration = Self {
             letter,
-            owner: format!("{}-{letter}", owner()?),
+            owner: format!("{}{}-{letter}", owner()?, provider.suffix()),
         };
         appearance::install(letter, &decoration.owner, label)?;
         Ok(decoration)
@@ -184,8 +185,8 @@ impl Drop for Drive {
 }
 
 // Приватная ссылка в пространстве имён сеанса отличает диск клиента от SUBST и сетевых дисков.
-pub fn cleanup() -> Result<()> {
-    let owner = owner()?;
+pub fn cleanup_for(provider: crate::Provider) -> Result<()> {
+    let owner = format!("{}{}", owner()?, provider.suffix());
     for letter in 'D'..='Z' {
         let device = format!("{owner}-{letter}");
         if let Err(error) = appearance::restore(letter, &device) {

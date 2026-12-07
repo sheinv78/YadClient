@@ -34,15 +34,21 @@ fn exists(name: &[u16]) -> Result<bool> {
 }
 
 impl Instance {
-    pub fn profile() -> Result<Self> {
+    pub fn profile(provider: crate::Provider) -> Result<Self> {
         let profile = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is missing")?;
         let mut hash = DefaultHasher::new();
         profile.to_string_lossy().to_uppercase().hash(&mut hash);
         let id = hash.finish();
         // Старые графические клиенты используют то же имя независимо от папки установки.
         Ok(Self {
-            window: wide(format!("Local\\YadClient.Desktop.{id:016x}")),
-            console: wide(format!("Local\\YadClient.Console.{id:016x}")),
+            window: wide(format!(
+                "Local\\YadClient.Desktop.{id:016x}{}",
+                provider.suffix()
+            )),
+            console: wide(format!(
+                "Local\\YadClient.Console.{id:016x}{}",
+                provider.suffix()
+            )),
         })
     }
 

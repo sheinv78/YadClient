@@ -15,10 +15,10 @@ fn cli_uses_the_desktop_language_for_help_and_input_errors() -> io::Result<()> {
     let directory = profile.join("YadClient");
     fs::create_dir_all(&directory)?;
     for (language, help, usage) in [
-        ("en", "Yandex Disk as a drive letter", "Invalid arguments."),
+        ("en", "Yandex Disk and Mail.ru Cloud", "Invalid arguments."),
         (
             "ru",
-            "Яндекс Диск как диск с буквой",
+            "Яндекс Диск и Облако Mail.ru",
             "Проверьте аргументы команды.",
         ),
     ] {
@@ -39,6 +39,12 @@ fn cli_uses_the_desktop_language_for_help_and_input_errors() -> io::Result<()> {
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains(help));
         let output = run(&["unknown"])?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(usage));
+        let output = run(&["mail", "status"])?;
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("O:"));
+        let output = run(&["mail", "run", "C:"])?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(usage));
         // Перенаправленный ввод и явный режим токена не должны запускать браузер.

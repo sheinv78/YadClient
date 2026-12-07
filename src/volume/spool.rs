@@ -1,8 +1,9 @@
+use crate::provider::CloudStorage;
 use crate::{
     Result, catalog,
-    disk::{Disk, Kind, Resource},
     i18n::Language,
     journal::{self, Upload},
+    provider::{Kind, Resource},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,7 +37,7 @@ impl Pending {
 
     pub fn create(
         spool: &Path,
-        disk: &Disk,
+        disk: &dyn CloudStorage,
         key: &Path,
         original: &Resource,
         preserve: bool,
@@ -114,7 +115,7 @@ impl Pending {
         Ok(entries)
     }
 
-    pub fn publish(&self, spool: &Path, disk: &Disk) -> Result<Resource> {
+    pub fn publish(&self, spool: &Path, disk: &dyn CloudStorage) -> Result<Resource> {
         let input = self.file(spool)?;
         input.sync_all()?;
         let digest = journal::copy_digest(input, io::sink())?;
@@ -126,7 +127,7 @@ impl Pending {
             file_id: 0,
             digest,
         };
-        catalog::publish(disk, &op, &self.body(spool))
+        disk.publish(&op, &self.original, &self.body(spool))
     }
 
     pub fn retire(&self, spool: &Path) -> Result<()> {

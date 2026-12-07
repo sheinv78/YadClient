@@ -49,6 +49,8 @@ jobs:
           if (!$client.WaitForInputIdle(15000)) { throw 'Previous desktop did not start.' }
           $log = Join-Path $PWD 'target/installer/bundle-smoke.log'
           ./installer/verify-ui.ps1 -Package $setup.FullName -Log $log -Launch $true -ReplacingProcessId $client.Id
+          $plan = Select-String -LiteralPath $log -Pattern 'Planned package: WinFsp, state: Present,.*execute: None,.*, cache: No, uncache: No,'
+          if (!$plan) { throw 'Updating YadClient must skip both execution and caching of an installed WinFsp package.' }
           try {
             $env:WINFSP_SDK = (Resolve-Path 'target/winfsp-sdk/DYNAMIC').Path
             cargo test --locked
@@ -58,6 +60,12 @@ jobs:
             if ($LASTEXITCODE) { throw 'Bundled DLL extraction failed.' }
             cargo test --locked --lib winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads -- --ignored --nocapture
             if ($LASTEXITCODE) { throw 'WinFsp drive test failed.' }
+            cargo test --locked --lib mail_drive_reads_and_writes_through_windows -- --ignored --nocapture
+            if ($LASTEXITCODE) { throw 'Concurrent Mail.ru and Yandex drive test failed.' }
+            cargo test --locked --lib installed_library_selects_its_matching_driver -- --ignored
+            if ($LASTEXITCODE) { throw 'WinFsp runtime and driver do not match.' }
+            cargo test --locked --test desktop one_window_switches_clouds_and_keeps_each_login_and_drive_letter -- --ignored
+            if ($LASTEXITCODE) { throw 'Cloud selector test failed.' }
           } finally {
             $p = Start-Process $setup.FullName -ArgumentList '/uninstall','/quiet','/norestart' -PassThru -Wait
             if ($p.ExitCode -ne 0) { throw "Bundle uninstall failed: $($p.ExitCode)" }

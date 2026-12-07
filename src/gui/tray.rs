@@ -53,10 +53,7 @@ impl Tray {
 
     pub fn update(&mut self, status: &str) {
         let mut tip = [0; 128];
-        for (slot, unit) in tip[..127]
-            .iter_mut()
-            .zip(format!("YadClient — {status}").encode_utf16())
-        {
+        for (slot, unit) in tip[..127].iter_mut().zip(status.encode_utf16()) {
             *slot = unit;
         }
         self.data.szTip = tip;

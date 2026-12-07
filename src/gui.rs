@@ -2,7 +2,7 @@ mod about;
 mod tray;
 
 use crate::{
-    Error, Result, credentials, drive,
+    Error, Provider, Result, credentials, drive,
     i18n::{Language, Text},
     runtime,
     settings::Settings,
@@ -20,7 +20,10 @@ use std::{io, mem, ptr, thread, time::Duration};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::{Com::*, LibraryLoader::GetModuleHandleW};
 use windows_sys::Win32::UI::{
-    Controls::{EM_SETLIMITTEXT, EM_SETPASSWORDCHAR},
+    Controls::{
+        EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+        InitCommonControlsEx, NMHDR, TCN_SELCHANGE,
+    },
     Input::KeyboardAndMouse::{EnableWindow, SetFocus},
     Shell::*,
     WindowsAndMessaging::*,
@@ -47,6 +50,11 @@ const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
 const RESET_TRAY: i32 = 1023;
 const ABOUT: i32 = 1025;
+const CLOUD: i32 = 1026;
+const PASSWORD_HINT: i32 = 1029;
+const SELECT_PROVIDER: u32 = WM_APP + 4;
+const EMAIL_LABEL: i32 = 1027;
+const EMAIL: i32 = 1028;
 const ACTION: u32 = WM_APP + 1;
 const TRAY_CALLBACK: u32 = WM_APP + 2;
 const WAKE: u32 = WM_APP + 3;
@@ -160,9 +168,13 @@ fn position(window: HWND, id: i32, x: i32, y: i32, width: i32, height: i32) {
     }
 }
 
-struct App {
+struct CloudPane {
+    provider: Provider,
     window: HWND,
-    tray: tray::Tray,
+    active: bool,
+    input: OsString,
+    email: OsString,
+    letter: char,
     settings: Settings,
     notices: Notifications,
     events: mpsc::Receiver<Event>,
@@ -180,39 +192,24 @@ struct App {
     detail: Option<Error>,
 }
 
-impl App {
-    fn new(window: HWND, settings: Settings) -> Result<Self> {
+impl CloudPane {
+    fn new(window: HWND, provider: Provider, settings: Settings) -> Result<Self> {
         let (sender, events) = mpsc::channel();
-        let signed = credentials::read().is_ok_and(|token| !token.is_empty());
+        let signed = (provider.module().signed_in)();
         let bound = false;
         let status = if signed {
             Text::Stopped
         } else {
-            Text::SignInToConnect
+            provider.module().sign_in
         };
         let language = settings.language.unwrap_or_else(Language::system);
-        check(window, AUTOSTART, runtime::gui_startup_enabled()?);
-        let mut index = 0;
-        for letter in 'D'..='Z' {
-            if letter == settings.letter || drive::available(letter) {
-                unsafe {
-                    SendDlgItemMessageW(
-                        window,
-                        LETTER,
-                        CB_ADDSTRING,
-                        0,
-                        wide(format!("{letter}:")).as_ptr() as isize,
-                    );
-                    if letter == settings.letter {
-                        SendDlgItemMessageW(window, LETTER, CB_SETCURSEL, index, 0);
-                    }
-                }
-                index += 1;
-            }
-        }
         Ok(Self {
+            provider,
             window,
-            tray: tray::Tray::new(window)?,
+            active: false,
+            input: OsString::new(),
+            email: OsString::new(),
+            letter: settings.letter,
             settings,
             notices: Notifications {
                 window: window as usize,
@@ -232,6 +229,55 @@ impl App {
             status,
             detail: None,
         })
+    }
+
+    fn hide_form(&mut self) {
+        self.input = text(self.window, INPUT);
+        label(self.window, INPUT, "");
+        self.email = text(self.window, EMAIL);
+        self.letter = self.selected_letter();
+        self.active = false;
+    }
+
+    fn selected_letter(&self) -> char {
+        if self.active {
+            text(self.window, LETTER)
+                .to_string_lossy()
+                .chars()
+                .next()
+                .unwrap_or(self.letter)
+        } else {
+            self.letter
+        }
+    }
+
+    fn show_form(&mut self) {
+        self.active = true;
+        let window = self.window;
+        unsafe {
+            SendDlgItemMessageW(window, LETTER, CB_RESETCONTENT, 0, 0);
+        }
+        let mut index = 0;
+        for letter in 'D'..='Z' {
+            if letter == self.letter || drive::available(letter) {
+                unsafe {
+                    SendDlgItemMessageW(
+                        window,
+                        LETTER,
+                        CB_ADDSTRING,
+                        0,
+                        wide(format!("{letter}:")).as_ptr() as isize,
+                    );
+                    if letter == self.letter {
+                        SendDlgItemMessageW(window, LETTER, CB_SETCURSEL, index, 0);
+                    }
+                }
+                index += 1;
+            }
+        }
+        self.apply_language();
+        label(window, INPUT, &self.input);
+        label(window, EMAIL, &self.email);
     }
 
     fn stopping(&self) -> bool {
@@ -255,7 +301,7 @@ impl App {
         language.apply_to_ui_thread();
         let title = format!(
             "{} ({})",
-            language.text(Text::Title),
+            language.text(self.provider.module().title),
             env!("CARGO_PKG_VERSION")
         );
         unsafe {
@@ -270,18 +316,21 @@ impl App {
                     wide(name).as_ptr() as isize,
                 );
             }
-            let index = match self.settings.language {
-                None => 0,
-                Some(Language::Ru) => 1,
-                Some(Language::En) => 2,
-            };
-            SendDlgItemMessageW(self.window, LANGUAGE, CB_SETCURSEL, index, 0);
         }
         for (id, message) in [
             (LANGUAGE_LABEL, Text::LanguageLabel),
+            (PASSWORD_HINT, Text::MailPasswordHint),
             (LETTER_LABEL, Text::DriveLetter),
             (AUTOSTART, Text::AtLogon),
-            (REGISTER, Text::CreateApp),
+            (
+                REGISTER,
+                if self.provider.module().password.is_some() {
+                    Text::CreateMailPassword
+                } else {
+                    Text::CreateApp
+                },
+            ),
+            (EMAIL_LABEL, Text::MailEmail),
             (STATUS_LABEL, Text::Status),
             (ABOUT, Text::About),
             (OPEN, Text::OpenDrive),
@@ -293,31 +342,34 @@ impl App {
         self.refresh_status();
     }
 
-    fn change_language(&mut self) -> Result<()> {
-        let preference =
-            match unsafe { SendDlgItemMessageW(self.window, LANGUAGE, CB_GETCURSEL, 0, 0) } {
-                0 => None,
-                1 => Some(Language::Ru),
-                2 => Some(Language::En),
-                _ => return Ok(()),
-            };
-        self.settings.language = preference;
-        self.language = preference.unwrap_or_else(Language::system);
-        self.apply_language();
-        self.settings.save()
-    }
-
     fn layout(&self) {
+        if !self.active {
+            return;
+        }
         let window = self.window;
         let project_login = self.project_login();
-        let account_y = 25;
+        let password_login = self.provider.module().password.is_some();
+        let password_form = password_login && !self.signed;
+        position(window, EMAIL_LABEL, 12, 54, 205, 11);
+        position(window, EMAIL, 12, 67, 214, 15);
+        let account_y = if password_form { 88 } else { 54 };
         position(window, LABEL, 12, account_y + 2, 205, 11);
         position(window, INPUT, 12, account_y + 15, 214, 15);
-        position(window, REGISTER, 12, account_y + 36, 102, 16);
+        position(
+            window,
+            REGISTER,
+            12,
+            account_y + 36,
+            if password_form { 132 } else { 102 },
+            16,
+        );
+        visible(window, PASSWORD_HINT, password_form);
         let (options_y, switch_x, switch_y) = if self.signed {
             (account_y + 22, 220, account_y)
         } else if project_login {
             (account_y + 24, 155, account_y + 1)
+        } else if password_form {
+            (account_y + 67, 119, account_y + 36)
         } else {
             (account_y + 57, 119, account_y + 36)
         };
@@ -364,7 +416,12 @@ impl App {
             );
         }
         let (prompt, button, switch) = match (&self.mode, self.signed) {
-            (_, true) => (Text::ConnectedAccount, Text::SignIn, Text::SignInAgain),
+            (_, false) if password_login => (Text::MailPassword, Text::SignIn, Text::SignInAgain),
+            (_, true) => (
+                self.provider.module().connected,
+                Text::SignIn,
+                Text::SignInAgain,
+            ),
             (LoginMode::Client, false) if project_login => (
                 Text::ClientId,
                 Text::YandexSignIn,
@@ -383,6 +440,9 @@ impl App {
         label(window, SWITCH, self.language.text(switch));
         visible(window, LABEL, !project_login);
         visible(window, INPUT, !self.signed && !project_login);
+        visible(window, EMAIL_LABEL, password_form);
+        visible(window, EMAIL, password_form);
+        visible(window, SWITCH, !password_form);
         visible(window, LOGIN, !self.signed);
         visible(
             window,
@@ -391,7 +451,7 @@ impl App {
         );
         visible(window, TOGGLE, self.signed);
         visible(window, OPEN, self.signed);
-        let mask = if matches!(self.mode, LoginMode::Client) {
+        let mask = if !password_login && matches!(self.mode, LoginMode::Client) {
             0
         } else {
             '●' as usize
@@ -409,13 +469,19 @@ impl App {
     }
 
     fn project_login(&self) -> bool {
-        !self.signed && matches!(self.mode, LoginMode::Client) && self.project_client_id.is_some()
+        self.provider.module().password.is_none()
+            && !self.signed
+            && matches!(self.mode, LoginMode::Client)
+            && self.project_client_id.is_some()
     }
 
     fn refresh_controls(&self) {
+        if !self.active {
+            return;
+        }
         let window = self.window;
         let idle = self.cancel.is_none() && !self.signing && !self.quitting;
-        for id in [LETTER, INPUT, LOGIN, REGISTER, SWITCH] {
+        for id in [LETTER, EMAIL, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
         }
         enable(window, LANGUAGE, !self.connecting);
@@ -444,9 +510,9 @@ impl App {
     }
 
     fn refresh_status(&mut self) {
-        let text = self.status_text();
-        label(self.window, STATUS, &text);
-        self.tray.update(&text);
+        if self.active {
+            label(self.window, STATUS, self.status_text());
+        }
     }
 
     fn set_status(&mut self, status: Text) {
@@ -466,16 +532,17 @@ impl App {
             return Ok(());
         }
         let mut requested = self.settings.clone();
-        if let Some(letter) = text(self.window, LETTER).to_string_lossy().chars().next() {
-            requested.letter = letter;
-        }
+        requested.letter = self.selected_letter();
+        self.letter = requested.letter;
         let cancel = Arc::new(AtomicBool::new(false));
+        let provider = self.provider;
         let notices = self.notices.clone();
         let running = cancel.clone();
         thread::Builder::new()
             .name("disk-sync".into())
             .spawn(move || {
                 let result = runtime::run_desktop(
+                    provider,
                     requested,
                     &running,
                     || notices.send(Event::Connected),
@@ -485,7 +552,7 @@ impl App {
             })?;
         self.cancel = Some(cancel);
         self.connecting = true;
-        self.set_status(Text::Connecting);
+        self.set_status(self.provider.module().connecting);
         self.layout();
         Ok(())
     }
@@ -504,6 +571,23 @@ impl App {
             return Ok(());
         }
         let input = text(self.window, INPUT).to_string_lossy().trim().to_owned();
+        if let Some(auth) = &self.provider.module().password {
+            let email = text(self.window, EMAIL).to_string_lossy().into_owned();
+            if email.trim().is_empty() || input.is_empty() {
+                return Err(Text::MailCredentials.into());
+            }
+            let notices = self.notices.clone();
+            thread::Builder::new()
+                .name("mail-login".into())
+                .spawn(move || {
+                    notices.send(Event::Signed((auth.save)(&email, &input)));
+                })?;
+            label(self.window, INPUT, "");
+            self.signing = true;
+            self.set_status(Text::MailChecking);
+            self.refresh_controls();
+            return Ok(());
+        }
         if matches!(self.mode, LoginMode::Client) {
             let client_id = self.project_client_id.as_deref().unwrap_or(&input);
             if self.project_client_id.is_some() && credentials::uses_browser_callback()? {
@@ -565,7 +649,10 @@ impl App {
                 };
                 notices.send(Event::Signed(result));
             })?;
-        label(self.window, INPUT, "");
+        self.input.clear();
+        if self.active {
+            label(self.window, INPUT, "");
+        }
         self.signing = true;
         self.set_status(Text::CheckingAccess);
         self.refresh_controls();
@@ -574,32 +661,6 @@ impl App {
 
     fn action(&mut self, action: i32) -> Result<()> {
         match action {
-            ABOUT => about::show(self.window, self.language)?,
-            SHOW => tray::show(self.window),
-            HIDE => tray::hide(self.window, self.tray.added, self.language),
-            LANGUAGE => self.change_language()?,
-            AUTOSTART => {
-                if let Err(error) = runtime::gui_startup(checked(self.window, AUTOSTART)) {
-                    check(self.window, AUTOSTART, runtime::gui_startup_enabled()?);
-                    return Err(error);
-                }
-            }
-            RESET_TRAY => {
-                self.tray.added = false;
-                self.refresh_status();
-            }
-            MENU => {
-                let selected = self.tray.menu(
-                    self.language,
-                    &self.status_text(),
-                    self.action_label(),
-                    self.signed && !self.stopping() && !self.quitting,
-                    self.bound,
-                )?;
-                if selected != 0 {
-                    post_action(self.window, selected);
-                }
-            }
             EXIT => {
                 self.quitting = true;
                 if let Some(cancelled) = &self.browser_cancel {
@@ -623,6 +684,22 @@ impl App {
                 } else {
                     self.start()?;
                 }
+            }
+            REGISTER
+                if !self.signed && !self.signing && self.provider.module().password.is_some() =>
+            {
+                shell_open(
+                    self.window,
+                    w!("open"),
+                    OsStr::new(
+                        self.provider
+                            .module()
+                            .password
+                            .as_ref()
+                            .unwrap()
+                            .settings_url,
+                    ),
+                )?;
             }
             REGISTER if !self.signed && !self.signing && self.project_client_id.is_none() => {
                 message(
@@ -650,11 +727,17 @@ impl App {
                     self.signed = false;
                     label(self.window, INPUT, "");
                     self.layout();
-                    self.set_status(Text::SignInToConnect);
+                    self.set_status(self.provider.module().sign_in);
                     unsafe {
                         SetFocus(GetDlgItem(
                             self.window,
-                            if self.project_login() { LOGIN } else { INPUT },
+                            if self.provider.module().password.is_some() {
+                                EMAIL
+                            } else if self.project_login() {
+                                LOGIN
+                            } else {
+                                INPUT
+                            },
                         ));
                     }
                 }
@@ -665,8 +748,10 @@ impl App {
         Ok(())
     }
 
-    fn notifications(&mut self) -> Result<()> {
+    fn notifications(&mut self) -> Result<bool> {
+        let mut handled = false;
         while let Ok(event) = self.events.try_recv() {
+            handled = true;
             match event {
                 Event::BrowserCode(result) => {
                     let cancelled = self
@@ -698,13 +783,15 @@ impl App {
                     self.layout();
                 }
                 Event::Connected => {
-                    self.settings = Settings::load()?;
+                    self.settings = Settings::load_for(self.provider)?;
                     self.bound = true;
                     self.connecting = false;
                     self.refresh_controls();
                 }
                 Event::Progress(progress) if !self.stopping() => match progress {
-                    runtime::Progress::Connecting => self.set_status(Text::Connecting),
+                    runtime::Progress::Connecting => {
+                        self.set_status(self.provider.module().connecting)
+                    }
                     runtime::Progress::Syncing => self.set_status(Text::Syncing),
                     runtime::Progress::Current => self.set_status(Text::Current),
                     runtime::Progress::Retrying(error) => {
@@ -715,11 +802,11 @@ impl App {
                     let paused = self.stopping() && !self.quitting;
                     self.cancel = None;
                     self.connecting = false;
-                    self.settings = Settings::load()?;
+                    self.settings = Settings::load_for(self.provider)?;
                     self.bound = false;
                     if paused {
-                        self.settings.resume = false;
-                        self.settings.save()?;
+                        self.settings =
+                            Settings::update(self.provider, |settings| settings.resume = false)?;
                     }
                     match result {
                         Ok(()) => self.set_status(Text::Stopped),
@@ -730,9 +817,12 @@ impl App {
                 Event::Progress(_) => {}
             }
         }
-        Ok(())
+        Ok(handled)
     }
 }
+
+mod desktop;
+use desktop::Desktop;
 
 fn post_action(window: HWND, action: i32) {
     unsafe {
@@ -745,8 +835,18 @@ unsafe extern "system" fn dialog(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_INITDIALOG => return 1,
         WM_CLOSE => HIDE,
         WM_SIZE if wp == SIZE_MINIMIZED as usize => HIDE,
-        WM_COMMAND if (wp & 0xffff) == LANGUAGE as usize && wp >> 16 == CBN_SELCHANGE as usize => {
-            LANGUAGE
+        WM_NOTIFY
+            if wp == CLOUD as usize
+                && lp != 0
+                && unsafe { (*(lp as *const NMHDR)).code } == TCN_SELCHANGE =>
+        {
+            CLOUD
+        }
+        WM_COMMAND
+            if wp >> 16 == CBN_SELCHANGE as usize
+                && matches!((wp & 0xffff) as i32, LANGUAGE | LETTER) =>
+        {
+            (wp & 0xffff) as i32
         }
         WM_COMMAND if wp >> 16 == BN_CLICKED as usize => match wp as i32 {
             IDCANCEL => HIDE,
@@ -782,9 +882,17 @@ pub(crate) fn stop_installed() -> Result<()> {
 }
 
 pub(crate) fn stop_installed_at(expected: &std::path::Path) -> Result<bool> {
+    let mut desktop_was_running = false;
+    for provider in Provider::ALL {
+        desktop_was_running |= stop_profile_at(expected, provider)?;
+    }
+    Ok(desktop_was_running)
+}
+
+fn stop_profile_at(expected: &std::path::Path, provider: Provider) -> Result<bool> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::*;
-    let instance = crate::instance::Instance::profile()?;
+    let instance = crate::instance::Instance::profile(provider)?;
     if let Some(window) = existing_window(&instance) {
         let mut pid = 0;
         unsafe {
@@ -814,7 +922,7 @@ pub(crate) fn stop_installed_at(expected: &std::path::Path) -> Result<bool> {
         }
         return Ok(true);
     } else if instance.console_running()? {
-        runtime::stop_volume()?;
+        runtime::stop_volume(provider)?;
         for _ in 0..900 {
             if !instance.console_running()? {
                 return Ok(false);
@@ -827,17 +935,25 @@ pub(crate) fn stop_installed_at(expected: &std::path::Path) -> Result<bool> {
 }
 
 fn run() -> Result<()> {
-    let startup = std::env::args_os()
+    let startup = std::env::args_os().skip(1).any(|arg| arg == "--startup");
+    let requested = std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "--startup");
-    let instance = crate::instance::Instance::profile()?;
+        .as_deref()
+        .and_then(Provider::from_command);
+    let instance = crate::instance::Instance::profile(Provider::Yandex)?;
     let Some(mutex) = instance.claim()? else {
         if startup {
             return Ok(());
         }
         for _ in 0..40 {
             if let Some(window) = existing_window(&instance) {
-                post_action(window, SHOW);
+                if let Some(index) = Provider::ALL.iter().position(|p| Some(*p) == requested) {
+                    unsafe {
+                        PostMessageW(window, SELECT_PROVIDER, index, 0);
+                    }
+                } else {
+                    post_action(window, SHOW);
+                }
                 return Ok(());
             }
             if instance.console_running()? {
@@ -847,9 +963,25 @@ fn run() -> Result<()> {
         }
         return Ok(());
     };
-    drive::cleanup()?;
-    let settings = Settings::load()?;
+    let mut guards = Vec::new();
+    for provider in Provider::ALL {
+        if provider != Provider::Yandex {
+            guards.push(
+                crate::instance::Instance::profile(provider)?
+                    .claim()?
+                    .ok_or(Text::AppRunning)?,
+            );
+        }
+        drive::cleanup_for(provider)?;
+    }
     let window = unsafe {
+        if InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TAB_CLASSES,
+        }) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
         SetProcessDPIAware();
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -869,16 +1001,17 @@ fn run() -> Result<()> {
     if unsafe { SetPropW(window, instance.window.as_ptr(), mutex.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let mut app = App::new(window, settings)?;
+    let mut app = Desktop::new(window, requested)?;
     unsafe {
         SendDlgItemMessageW(window, INPUT, EM_SETLIMITTEXT, 4096, 0);
     }
-    app.apply_language();
     if !startup {
         tray::show(window);
     }
-    if app.signed && app.settings.resume {
-        app.start()?;
+    for pane in &mut app.clouds {
+        if pane.signed && pane.settings.resume {
+            pane.start()?;
+        }
     }
     // Если Проводник ещё запускается, повторяем добавление значка по таймеру.
     unsafe {
@@ -895,9 +1028,15 @@ fn run() -> Result<()> {
         }
         let result = if msg.hwnd == window && msg.message == ACTION {
             app.action(msg.wParam as i32)
+        } else if msg.hwnd == window && msg.message == SELECT_PROVIDER {
+            if let Some(provider) = Provider::ALL.get(msg.wParam) {
+                app.select(*provider);
+                tray::show(window);
+            }
+            Ok(())
         } else {
             if msg.hwnd == window && msg.message == WM_TIMER && !app.tray.added {
-                app.refresh_status();
+                app.update_tray();
             } else if msg.message != WAKE && unsafe { IsDialogMessageW(window, &msg) } == 0 {
                 unsafe {
                     TranslateMessage(&msg);
@@ -910,13 +1049,19 @@ fn run() -> Result<()> {
             if unsafe { IsWindowVisible(window) } != 0 {
                 message(
                     window,
-                    &app.language.describe(error.as_ref()),
+                    &app.current().language.describe(error.as_ref()),
                     MB_ICONWARNING,
                 );
             }
-            app.set_error(Text::ActionFailed, error);
+            let index = app.selected;
+            app.clouds[index].set_error(Text::ActionFailed, error);
+            app.update_tray();
         }
-        if app.quitting && !app.signing && app.cancel.is_none() {
+        if app
+            .clouds
+            .iter()
+            .all(|pane| pane.quitting && !pane.signing && pane.cancel.is_none())
+        {
             break;
         }
     }

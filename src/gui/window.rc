@@ -1,5 +1,6 @@
 #pragma code_page(65001)
 #include <windows.h>
+#include <commctrl.h>
 
 102 ICON "assets/yadclient.ico"
 
@@ -8,12 +9,14 @@ STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMEN
 CAPTION "YadClient"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "", 1016, 12, 6, 60, 11
-    COMBOBOX        1017, 76, 3, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "", 1013, 170, 6, 43, 11
-    COMBOBOX        1014, 215, 2, 99, 65, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-
-
+    CONTROL         "", 1026, "SysTabControl32", WS_TABSTOP | WS_GROUP | TCS_FIXEDWIDTH, 12, 5, 302, 16
+    LTEXT           "", 1016, 12, 34, 60, 11
+    COMBOBOX        1017, 76, 31, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", 1013, 170, 34, 43, 11
+    COMBOBOX        1014, 215, 31, 99, 65, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", 1029, 145, 127, 169, 26
+    LTEXT           "", 1027, 12, 45, 205, 11
+    EDITTEXT        1028, 12, 58, 214, 15, ES_AUTOHSCROLL
 
     LTEXT           "", 1003, 12, 45, 205, 11
     EDITTEXT        1004, 12, 58, 214, 15, ES_AUTOHSCROLL

@@ -4,7 +4,7 @@
   <String Id="CheckingForUpdatesLabel" Value="Проверка обновлений" />
   <String Id="UpdateButton" Value="Обновить до версии [WixStdBAUpdateAvailable]" />
   <String Id="InstallHeader" Value="Установка YadClient" />
-  <String Id="InstallMessage" Value="Мастер установит YadClient и при необходимости драйвер WinFsp для подключения Яндекс Диска в Проводнике." />
+  <String Id="InstallMessage" Value="Мастер установит YadClient и драйвер WinFsp для подключения Яндекс Диска и Облака Mail.ru в Проводнике." />
   <String Id="InstallMessageOptions" Value="Выберите параметры установки или нажмите «Установить»." />
   <String Id="InstallVersion" Value="Версия [WixBundleVersion]" />
   <String Id="ConfirmCancelMessage" Value="Отменить установку?" />
@@ -51,7 +51,7 @@
   <String Id="FailureRepairHeader" Value="Не удалось восстановить программу" />
   <String Id="FailureUninstallHeader" Value="Не удалось удалить программу" />
   <String Id="FailureUnsafeUninstallHeader" Value="Не удалось удалить программу" />
-  <String Id="FailureHyperlinkLogText" Value="Подробности ошибки доступны в &lt;a href=&quot;#&quot;&gt;журнале установки&lt;/a&gt;." />
+  <String Id="FailureHyperlinkLogText" Value="&lt;a href=&quot;#&quot;&gt;Открыть журнал установки&lt;/a&gt;" />
   <String Id="FailureRestartText" Value="Для завершения отката требуется перезагрузка." />
   <String Id="FailureRestartButton" Value="Перезагрузить" />
   <String Id="FailureCloseButton" Value="Закрыть" />
@@ -63,9 +63,4 @@
   <String Id="FilesInUseRetryButton" Value="Повторить" />
   <String Id="FilesInUseIgnoreButton" Value="Пропустить" />
   <String Id="FilesInUseExitButton" Value="Выйти" />
-  <UI Control="InstallButton" Width="112" />
-  <UI Control="RepairButton" Width="112" />
-  <UI Control="LaunchButton" Width="156" />
-  <UI Control="SuccessRestartButton" Width="116" />
-  <UI Control="FailureRestartButton" Width="116" />
 </WixLocalization>
