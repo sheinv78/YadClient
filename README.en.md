@@ -2,6 +2,8 @@
 
 [Русский](README.md)
 
+![Yandex Disk on Y: and Mail.ru Cloud on O: in File Explorer](yadclient-two-clouds-en.png)
+
 YadClient mounts Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) as drives in Windows File Explorer. You can connect both at once, copy files between them and edit files in your usual applications. File contents are downloaded as you read them. YadClient uses WinFsp to mount the drives, the Yandex Disk REST API to access Yandex and WebDAV to access Mail.ru Cloud.
 
 ## Installation
