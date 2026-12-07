@@ -1,0 +1,48 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="YadClient Driver Setup" Manufacturer="Vladimir Shein" Version="$(ProductVersion)"
+           UpgradeCode="359BB516-AB4D-4194-804D-3CD999606430" Scope="perMachine"
+           InstallerVersion="500" Compressed="yes" Language="1033">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer YadClient driver setup is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
+    <Property Id="DRIVERWASARMED">
+      <DirectorySearch Id="FindDriverStage" Path="[ProgramFiles64Folder]YadClient Driver Setup" Depth="0">
+        <FileSearch Id="FindArmedMarker" Name="armed" />
+      </DirectorySearch>
+    </Property>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="DriverStageFolder" Name="YadClient Driver Setup">
+        <Component Id="BootWorker" Guid="6ACFE2A5-187A-4555-85AB-449016258857" Bitness="always64">
+          <File Id="DriverBootExe" Name="driver-boot.exe" Source="$(DriverBootExe)" KeyPath="yes" />
+          <File Id="VendorMsi" Name="WinFsp.msi" Source="$(WinFspMsi)" />
+          <RemoveFile Id="RemovePending" Name="pending" On="uninstall" />
+          <RemoveFile Id="RemoveArmed" Name="armed" On="uninstall" />
+          <RemoveFile Id="RemoveResult" Name="result.txt" On="uninstall" />
+          <RemoveFile Id="RemoveDriverLog" Name="winfsp-install.log" On="uninstall" />
+          <RemoveFile Id="RemoveWorkerLock" Name="worker.lock" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="DriverTask" Title="YadClient driver setup" Level="1">
+      <ComponentRef Id="BootWorker" />
+    </Feature>
+
+    <CustomAction Id="RegisterBootTask" FileRef="DriverBootExe" ExeCommand="--register"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="UndoBootTaskRegistration" FileRef="DriverBootExe" ExeCommand="--unregister"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="UnregisterBootTask" FileRef="DriverBootExe" ExeCommand="--unregister"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreBootTask" FileRef="DriverBootExe" ExeCommand="--register"
+                  Execute="rollback" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RestoreBootTask" Before="UnregisterBootTask" Condition='REMOVE~="ALL" AND DRIVERWASARMED' />
+      <Custom Action="UnregisterBootTask" Before="RemoveFiles" Condition='REMOVE~="ALL"' />
+      <Custom Action="UndoBootTaskRegistration" After="InstallFiles"
+              Condition='NOT REMOVE~="ALL" AND (NOT Installed OR REINSTALL) AND NOT DRIVERWASARMED' />
+      <Custom Action="RegisterBootTask" After="UndoBootTaskRegistration"
+              Condition='NOT REMOVE~="ALL" AND (NOT Installed OR REINSTALL)' />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

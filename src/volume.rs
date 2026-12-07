@@ -14,7 +14,7 @@ use crate::{
 };
 type OperationResult<T> = std::result::Result<T, i32>;
 use crate::provider::CloudStorage;
-use spool::Pending;
+use spool::{Pending, Published};
 use std::{
     collections::HashMap,
     fs::File,
@@ -27,11 +27,19 @@ use std::{
 use widestring::{U16CStr, U16CString};
 use windows_sys::Win32::Foundation::*;
 
-type Node = Arc<Mutex<Entry>>;
+type Node = Arc<FileNode>;
+struct FileNode {
+    entry: Mutex<Entry>,
+    // Serializes changes to the spool body with its upload. Metadata and reads
+    // remain accessible while the provider confirms the write.
+    contents: Mutex<()>,
+}
 type Table = HashMap<String, Node>;
 const DIRECTORY_REFRESH: Duration = Duration::from_secs(5);
 const MAX_DIRECTORY_AGE: Duration = Duration::from_secs(60);
 const SPACE_TTL: Duration = Duration::from_secs(30);
+// Explorer closes the new item before it opens the inline name editor.
+const NEW_ITEM_NAMING_TIME: Duration = Duration::from_secs(30);
 
 struct Entry {
     key: PathBuf,
@@ -39,8 +47,11 @@ struct Entry {
     id: u64,
     handles: usize,
     pending: Option<Pending>,
+    // Present only while this mount knows the initial upload has never been attempted.
+    naming_until: Option<Instant>,
     deleted: bool,
     restored: bool,
+    committing: bool,
 }
 
 fn hash(value: impl Hash) -> u64 {
@@ -101,9 +112,17 @@ impl Entry {
             resource,
             handles: 0,
             pending: None,
+            naming_until: None,
             deleted: false,
             restored: false,
+            committing: false,
         }
+    }
+    fn into_node(self) -> Node {
+        Arc::new(FileNode {
+            entry: Mutex::new(self),
+            contents: Mutex::new(()),
+        })
     }
     fn is_dir(&self) -> bool {
         self.resource.kind == Kind::Dir
@@ -152,21 +171,27 @@ impl Entry {
             None => Ok(self.resource.length()? as u64),
         }
     }
-    fn publish(&mut self, volume: &Volume) -> Result<bool> {
+    fn publish(&mut self, volume: &Volume) -> Result<()> {
+        self.naming_until = None;
         let Some(pending) = &self.pending else {
-            return Ok(false);
+            return Ok(());
         };
         let saved = pending.publish(&volume.spool, volume.disk.as_ref())?;
-        pending.retire(&volume.spool)?;
+        self.finish_publish(&volume.spool, saved)
+    }
+
+    fn finish_publish(&mut self, spool: &Path, saved: Published) -> Result<()> {
+        self.pending.as_ref().unwrap().retire(spool)?;
         self.pending = None;
-        if saved.path != self.resource.path {
-            // Облачная версия изменилась. После перечитывания каталога видны обе копии.
-            self.deleted = true;
-        } else {
+        if let Published::Resource(saved) = saved
+            && saved.path == self.resource.path
+        {
             self.resource = saved;
             self.restored = false;
+        } else {
+            self.deleted = true;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -179,10 +204,16 @@ struct Namespace {
 }
 
 impl Namespace {
+    fn has_descendants(&self, index: &str) -> bool {
+        self.nodes
+            .keys()
+            .any(|child| child != index && Path::new(child).starts_with(index))
+    }
+
     fn lookup(&self, path: &Path) -> OperationResult<Node> {
         self.nodes
             .get(&key(path))
-            .filter(|n| !n.lock().unwrap().deleted)
+            .filter(|n| !n.entry.lock().unwrap().deleted)
             .cloned()
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
     }
@@ -202,6 +233,27 @@ impl Namespace {
         self.snapshots.invalidate(|cached| cached == index);
     }
 
+    // The local change is already reflected in nodes. Keep the warm directory
+    // for Explorer, but discard any snapshot or request predating the edit.
+    fn children_changed(&mut self, index: &str) {
+        // Removing a member of a case-insensitive collision group can change the
+        // Windows aliases of the remaining children (for example file~1).
+        if self
+            .listed
+            .get(index)
+            .is_some_and(|l| l.has_name_collisions || l.restored)
+        {
+            self.invalidate(index);
+            return;
+        }
+        self.loading.remove(index);
+        self.failures.remove(index);
+        self.snapshots.invalidate(|cached| cached == index);
+        if let Some(listing) = self.listed.get_mut(index) {
+            listing.generation = listing.generation.wrapping_add(1);
+        }
+    }
+
     fn invalidate_tree(&mut self, index: &str) {
         let inside = |cached: &str| Path::new(cached).starts_with(index);
         self.listed.retain(|cached, _| !inside(cached));
@@ -213,6 +265,8 @@ impl Namespace {
 
 struct Listing {
     checked: Instant,
+    has_name_collisions: bool,
+    generation: u64,
     refresh_requested: bool,
     restored: bool,
 }
@@ -246,14 +300,11 @@ impl Volume {
         );
         let mut nodes = Table::new();
         let root = Entry::new(PathBuf::new(), make_resource(ROOT.to_owned(), Kind::Dir));
-        nodes.insert(String::new(), Arc::new(Mutex::new(root)));
+        nodes.insert(String::new(), root.into_node());
         for pending in Pending::load(&spool)? {
             let mut entry = Entry::new(pending.key.clone(), pending.original.clone());
             entry.pending = Some(pending);
-            if nodes
-                .insert(key(&entry.key), Arc::new(Mutex::new(entry)))
-                .is_some()
-            {
+            if nodes.insert(key(&entry.key), entry.into_node()).is_some() {
                 return Err("Duplicate pending upload record".into());
             }
         }
@@ -292,10 +343,51 @@ impl Volume {
         }
     }
 
+    // An unpublished directory is empty. Before adding any child, establish
+    // its ownership on the provider and check the actual destination listing.
+    fn writable_parent(&self, path: &Path) -> OperationResult<MutexGuard<'_, Namespace>> {
+        loop {
+            let mut ns = self.parent_directory(path, false)?;
+            let Some(parent) = path.parent() else {
+                return Ok(ns);
+            };
+            let node = ns.lookup(parent)?;
+            if node.entry.lock().unwrap().pending.is_none() {
+                if ns.listed.contains_key(&key(parent)) {
+                    return Ok(ns);
+                }
+                // The worker confirmed the parent after directory() saw its
+                // empty local view. Fetch the real listing before mutation.
+                continue;
+            }
+            let _contents = node.contents.lock().unwrap();
+            let mut e = node.entry.lock().unwrap();
+            if !e.is_dir() {
+                return Err(STATUS_NOT_A_DIRECTORY);
+            }
+            e.publish(self).map_err(status)?;
+            let index = key(parent);
+            ns.invalidate(&index);
+            let grandparent = key(parent.parent().ok_or(STATUS_ACCESS_DENIED)?);
+            if e.deleted {
+                ns.nodes.remove(&index);
+                ns.invalidate(&grandparent);
+                return Err(STATUS_OBJECT_NAME_COLLISION);
+            }
+            ns.children_changed(&grandparent);
+        }
+    }
+
     fn directory(&self, path: &Path, browsing: bool) -> OperationResult<MutexGuard<'_, Namespace>> {
         let index = key(path);
         loop {
             let mut ns = self.namespace.lock().unwrap();
+            if ns.nodes.get(&index).is_some_and(|node| {
+                let e = node.entry.lock().unwrap();
+                !e.deleted && e.is_dir() && e.pending.is_some()
+            }) {
+                return Ok(ns);
+            }
             if ns.cached(&index, browsing) {
                 return Ok(ns);
             }
@@ -314,7 +406,7 @@ impl Volume {
                 continue;
             }
             let node = ns.lookup(path)?;
-            let dir = node.lock().unwrap();
+            let dir = node.entry.lock().unwrap();
             if !dir.is_dir() {
                 return Err(STATUS_NOT_A_DIRECTORY);
             }
@@ -371,19 +463,21 @@ impl Volume {
         let mut children = std::collections::HashSet::new();
         let mut removed_dirs = Vec::new();
         let mut changed = false;
-        for (name, resource) in names::named_resources(resources) {
+        let (named, mut has_name_collisions) = names::named_resources(resources);
+        for (name, resource) in named {
             let child = base.join(name);
             let k = key(&child);
-            children.insert(k.clone());
+            has_name_collisions |= !children.insert(k.clone());
             let node = ns.nodes.entry(k).or_insert_with(|| {
                 changed = true;
                 let mut entry = Entry::new(child.clone(), resource.clone());
                 entry.restored = restored;
-                Arc::new(Mutex::new(entry))
+                entry.into_node()
             });
-            let mut entry = node.lock().unwrap();
+            let mut entry = node.entry.lock().unwrap();
             if entry.pending.is_none()
                 && entry.handles == 0
+                && !entry.committing
                 && (entry.resource != resource || entry.deleted)
             {
                 changed = true;
@@ -402,11 +496,11 @@ impl Volume {
             if Path::new(k).parent() != Some(Path::new(&index)) || children.contains(k) {
                 return true;
             }
-            let entry = node.lock().unwrap();
+            let entry = node.entry.lock().unwrap();
             if entry.is_dir() {
                 removed_dirs.push(k.clone());
             }
-            let keep = entry.pending.is_some() || entry.handles != 0;
+            let keep = entry.pending.is_some() || entry.handles != 0 || entry.committing;
             changed |= !keep;
             keep
         });
@@ -426,6 +520,8 @@ impl Volume {
             index,
             Listing {
                 checked: Instant::now(),
+                has_name_collisions,
+                generation: 0,
                 refresh_requested: restored,
                 restored,
             },
@@ -441,17 +537,24 @@ impl Volume {
                 .iter_mut()
                 .find(|(_, listing)| listing.refresh_requested)?;
             listing.refresh_requested = false;
-            let (index, checked) = (index.clone(), listing.checked);
+            let (index, checked, generation) = (index.clone(), listing.checked, listing.generation);
             let node = ns.nodes.get(&index)?;
-            let dir = node.lock().unwrap();
-            (index, checked, dir.key.clone(), dir.resource.path.clone())
+            let dir = node.entry.lock().unwrap();
+            (
+                index,
+                checked,
+                generation,
+                dir.key.clone(),
+                dir.resource.path.clone(),
+            )
         };
-        let (index, checked, base, remote) = request;
+        let (index, checked, generation, base, remote) = request;
         // Пока Яндекс отвечает, Проводник может открывать файлы по прежнему снимку.
         let resources = self.disk.list(&remote);
         let mut ns = self.namespace.lock().unwrap();
         if let Some(listing) = ns.listed.get_mut(&index)
             && listing.checked == checked
+            && listing.generation == generation
         {
             if let Ok(resources) = resources {
                 ns.snapshots.remember(&index, &remote, &resources);
@@ -515,7 +618,58 @@ impl Volume {
         Ok(space)
     }
 
-    fn retry(&self) -> Result<()> {
+    fn upload_closed(&self, node: &Node, draining: bool) -> Result<()> {
+        let contents = node.contents.lock().unwrap();
+        let pending = {
+            let mut e = node.entry.lock().unwrap();
+            if (e.handles != 0 && !e.is_dir())
+                || e.deleted
+                || (!draining && e.naming_until.is_some_and(|t| Instant::now() < t))
+            {
+                return Ok(());
+            }
+            // Even a failed HTTP request may already have created the remote file.
+            e.naming_until = None;
+            let Some(pending) = &e.pending else {
+                return Ok(());
+            };
+            pending.clone()
+        };
+        let saved = pending.publish(&self.spool, self.disk.as_ref())?;
+        let (parent, conflict) = {
+            let mut e = node.entry.lock().unwrap();
+            e.finish_publish(&self.spool, saved)?;
+            // Until the directory's in-flight listings are discarded, a stale
+            // reply must not erase the file we just confirmed.
+            e.committing = true;
+            (key(e.key.parent().unwrap()), e.deleted)
+        };
+        // Rename and delete take the namespace first, then the contents lock.
+        drop(contents);
+        let mut ns = self.namespace.lock().unwrap();
+        // A refresh may have seen the provider's temporary upload name before
+        // it was moved. Reconcile aliases if the directory contains that name.
+        if conflict && pending.original.kind == Kind::Dir {
+            let index = key(&pending.key);
+            if ns
+                .nodes
+                .get(&index)
+                .is_some_and(|current| Arc::ptr_eq(current, node))
+            {
+                ns.nodes.remove(&index);
+            }
+            ns.invalidate_tree(&index);
+        }
+        if conflict || ns.nodes.contains_key(&key(&pending.local_staging_name())) {
+            ns.invalidate(&parent);
+        } else {
+            ns.children_changed(&parent);
+        }
+        node.entry.lock().unwrap().committing = false;
+        Ok(())
+    }
+
+    fn retry(&self, draining: bool) -> Result<Progress> {
         let nodes: Vec<_> = self
             .namespace
             .lock()
@@ -524,22 +678,19 @@ impl Volume {
             .values()
             .cloned()
             .collect();
-        let mut changed = Vec::new();
-        let mut result = Ok(());
+        let mut result = Ok(Progress::Current);
         for node in nodes {
-            let mut e = node.lock().unwrap();
-            if e.handles == 0 && e.pending.is_some() {
-                match e.publish(self) {
-                    Ok(true) => changed.push(key(e.key.parent().unwrap())),
-                    Ok(false) => (),
-                    Err(error) => result = Err(error),
+            let queued = {
+                let e = node.entry.lock().unwrap();
+                if e.pending.is_none() {
+                    continue;
                 }
-            }
-        }
-        if !changed.is_empty() {
-            let mut ns = self.namespace.lock().unwrap();
-            for parent in changed {
-                ns.invalidate(&parent);
+                e.handles == 0 || e.is_dir()
+            };
+            if queued && let Err(error) = self.upload_closed(&node, draining) {
+                result = Err(error);
+            } else if result.is_ok() && node.entry.lock().unwrap().pending.is_some() {
+                result = Ok(Progress::Syncing);
             }
         }
         result
@@ -582,10 +733,9 @@ impl Volume {
             let mut last_cache_save = Instant::now();
             let mut warm_root = true;
             loop {
-                let state = match self.retry() {
-                    Ok(()) => Progress::Current,
-                    Err(error) => Progress::Retrying(error.to_string()),
-                };
+                let state = self
+                    .retry(false)
+                    .unwrap_or_else(|error| Progress::Retrying(error.to_string()));
                 if last.as_ref() != Some(&state) {
                     report(state.clone());
                     last = Some(state);
@@ -622,9 +772,9 @@ impl Volume {
         drop(mount);
         // Старый драйвер может завершить диспетчер без последнего Close для кэшированного файла.
         for (_, node) in self.open_files.lock().unwrap().drain() {
-            node.lock().unwrap().handles -= 1;
+            node.entry.lock().unwrap().handles -= 1;
         }
-        let result = result.and_then(|_| self.retry());
+        let result = result.and_then(|_| self.retry(true).map(|_| ()));
         self.save_listings();
         result
     }

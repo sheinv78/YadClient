@@ -10,15 +10,35 @@ fn time(value: &str) -> SystemTime {
 }
 
 impl Volume {
+    fn confirmed_metadata(&self, path: &str, kind: Kind) -> Option<Resource> {
+        self.disk.resource(path).ok().flatten().filter(|r| {
+            r.path == path
+                && r.kind == kind
+                && Some(r.name.as_str()) == path.rsplit('/').next()
+                && r.length().is_ok()
+        })
+    }
+
     pub(super) fn info(&self, e: &Entry) -> OperationResult<FileInfo> {
-        let modified = if let Some(p) = &e.pending {
-            p.file(&self.spool)
-                .and_then(|f| f.metadata()?.modified())
-                .map_err(|e| status(e.into()))?
+        let (created, modified, size) = if let Some(p) = &e.pending {
+            let meta = p
+                .file(&self.spool)
+                .and_then(|f| f.metadata())
+                .map_err(|e| status(e.into()))?;
+            let modified = meta.modified().map_err(|e| status(e.into()))?;
+            let created = if e.resource.created.is_empty() {
+                meta.created().unwrap_or(modified)
+            } else {
+                time(&e.resource.created)
+            };
+            (created, modified, meta.len())
         } else {
-            time(&e.resource.modified)
+            (
+                time(&e.resource.created),
+                time(&e.resource.modified),
+                e.length(&self.spool).map_err(status)?,
+            )
         };
-        let size = e.length(&self.spool).map_err(status)?;
         let ticks = |value: SystemTime| {
             (value
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -41,7 +61,7 @@ impl Volume {
             } else {
                 FILE_ATTRIBUTE_ARCHIVE
             },
-            created: ticks(time(&e.resource.created)),
+            created: ticks(created),
             accessed: ticks(modified),
             written: ticks(modified),
             changed: ticks(modified),
@@ -53,7 +73,8 @@ impl Volume {
     }
 
     pub(super) fn remove(&self, ns: &mut Namespace, node: &Node) -> OperationResult<()> {
-        let mut e = node.lock().unwrap();
+        let _contents = node.contents.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
         if e.deleted {
             return Ok(());
         }
@@ -61,22 +82,40 @@ impl Volume {
             return Err(STATUS_ACCESS_DENIED);
         }
         e.verify_restored(self.disk.as_ref())?;
+        let local_directory = e.is_dir() && e.pending.is_some() && e.naming_until.is_some();
+        if e.is_dir() && e.pending.is_some() && !local_directory {
+            e.publish(self).map_err(status)?;
+            if e.deleted {
+                ns.nodes.remove(&key(&e.key));
+                ns.invalidate(&key(e.key.parent().unwrap()));
+                return Err(STATUS_FILE_INVALID);
+            }
+        }
         let remote = &e.resource;
-        if e.is_dir() {
+        if e.is_dir() && !local_directory {
             if !self.disk.list(&remote.path).map_err(status)?.is_empty() {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY);
             }
         }
-        if e.is_dir() || remote.versioned() || !remote.modified.is_empty() || e.pending.is_none() {
+        let remote_exists =
+            e.is_dir() || remote.versioned() || !remote.modified.is_empty() || e.pending.is_none();
+        if remote_exists && !local_directory {
             self.disk.remove(remote).map_err(status)?;
         }
         if let Some(p) = &e.pending {
             p.retire(&self.spool).map_err(status)?;
         }
+        let listing_known = e.pending.is_none() || e.naming_until.is_some();
         e.deleted = true;
         e.pending = None;
         ns.nodes.remove(&key(&e.key));
-        ns.invalidate(&key(e.key.parent().unwrap()));
+        let parent = key(e.key.parent().unwrap());
+        if listing_known {
+            ns.children_changed(&parent);
+        } else {
+            // An unconfirmed upload may already have reached the server.
+            ns.invalidate(&parent);
+        }
         if e.is_dir() {
             ns.invalidate_tree(&key(&e.key));
         }
@@ -92,13 +131,17 @@ impl Volume {
         flags: u32,
     ) -> OperationResult<(Node, FileInfo)> {
         let path = path(name)?;
-        let mut ns = self.parent_directory(&path, !create)?;
+        let mut ns = if create {
+            self.writable_parent(&path)?
+        } else {
+            self.parent_directory(&path, true)?
+        };
         let node = match ns.lookup(&path) {
             Ok(node) if !create => node,
             Ok(_) => return Err(STATUS_OBJECT_NAME_COLLISION),
             Err(STATUS_OBJECT_NAME_NOT_FOUND) if create => {
                 let parent = ns.lookup(path.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
-                let mut parent = parent.lock().unwrap();
+                let mut parent = parent.entry.lock().unwrap();
                 if !parent.is_dir() {
                     return Err(STATUS_NOT_A_DIRECTORY);
                 }
@@ -113,19 +156,34 @@ impl Volume {
                     parent.key.join(leaf),
                     make_resource(dest, if directory { Kind::Dir } else { Kind::File }),
                 );
-                if directory {
+                let parent_index = key(&parent.key);
+                let path_index = key(&path);
+                if directory && ns.has_descendants(&path_index) {
+                    // This name belonged to an earlier directory with cached
+                    // descendants. Reconcile with the provider before reuse.
                     self.disk.mkdir(&e.resource.path).map_err(status)?;
+                    if let Some(saved) = self.confirmed_metadata(&e.resource.path, Kind::Dir) {
+                        e.resource = saved;
+                    }
+                    ns.invalidate(&parent_index);
                 } else {
                     e.stage(self, false)?;
+                    e.naming_until = Some(Instant::now() + NEW_ITEM_NAMING_TIME);
+                    ns.children_changed(&parent_index);
                 }
-                let node = Arc::new(Mutex::new(e));
-                ns.invalidate(&key(&parent.key));
+                if directory {
+                    ns.invalidate_tree(&path_index);
+                }
+                let node = e.into_node();
                 ns.nodes.insert(key(&path), node.clone());
                 node
             }
             Err(e) => return Err(e),
         };
-        let mut e = node.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
+        if e.deleted {
+            return Err(STATUS_DELETE_PENDING);
+        }
         if e.is_dir() && flags & 0x40 != 0 {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
@@ -142,7 +200,7 @@ impl Volume {
         if offset < 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let e = node.lock().unwrap();
+        let e = node.entry.lock().unwrap();
         let length = e.length(&self.spool).map_err(status)?;
         let count = (length.saturating_sub(offset as u64)).min(out.len() as u64) as usize;
         if count == 0 {
@@ -169,7 +227,7 @@ impl Volume {
                     )
                     .map_err(status)?;
                 if !was_cached && self.reads.contains_entire_file(&id, length) {
-                    let path = node.lock().unwrap().key.clone();
+                    let path = node.entry.lock().unwrap().key.clone();
                     self.recall_updates
                         .lock()
                         .unwrap()
@@ -195,9 +253,13 @@ impl Volume {
         append: bool,
         constrained: bool,
     ) -> OperationResult<u32> {
-        let mut e = node.lock().unwrap();
+        let _contents = node.contents.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
         if e.deleted {
             return Err(STATUS_DELETE_PENDING);
+        }
+        if e.is_dir() {
+            return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
         let size = e.length(&self.spool).map_err(status)?;
         let pos = if append { size } else { offset };
@@ -210,6 +272,7 @@ impl Volume {
             return Ok(0);
         }
         let mut f = e.stage(self, pos != 0 || (count as u64) < size)?;
+        e.naming_until = None;
         f.seek(SeekFrom::Start(pos))
             .and_then(|_| f.write_all(&data[..count]))
             .map_err(|e| status(e.into()))?;
@@ -217,17 +280,25 @@ impl Volume {
     }
 
     pub(super) fn resize(&self, node: &Node, size: u64, allocation: bool) -> OperationResult<()> {
-        let mut e = node.lock().unwrap();
+        let _contents = node.contents.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
+        if e.deleted {
+            return Err(STATUS_DELETE_PENDING);
+        }
+        if e.is_dir() {
+            return Err(STATUS_FILE_IS_A_DIRECTORY);
+        }
         let current = e.length(&self.spool).map_err(status)?;
         if size != current && (!allocation || size < current) {
             e.stage(self, size != 0)?
                 .set_len(size)
                 .map_err(|e| status(e.into()))?;
+            e.naming_until = None;
         }
         Ok(())
     }
     pub(super) fn flush(&self, node: &Node) -> OperationResult<()> {
-        if let Some(p) = &node.lock().unwrap().pending {
+        if let Some(p) = &node.entry.lock().unwrap().pending {
             p.file(&self.spool)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| status(e.into()))?;
@@ -235,10 +306,10 @@ impl Volume {
         Ok(())
     }
     pub(super) fn can_delete(&self, node: &Node) -> OperationResult<()> {
-        if !node.lock().unwrap().is_dir() {
+        if !node.entry.lock().unwrap().is_dir() {
             return Ok(());
         }
-        let parent = node.lock().unwrap().key.clone();
+        let parent = node.entry.lock().unwrap().key.clone();
         if parent.as_os_str().is_empty() {
             return Err(STATUS_ACCESS_DENIED);
         }
@@ -246,23 +317,83 @@ impl Volume {
         if ns
             .nodes
             .values()
-            .any(|v| v.lock().unwrap().key.parent() == Some(&parent))
+            .any(|v| v.entry.lock().unwrap().key.parent() == Some(&parent))
         {
             Err(STATUS_DIRECTORY_NOT_EMPTY)
         } else {
             Ok(())
         }
     }
+    fn rename_unpublished(&self, node: &Node, dest: &Path, leaf: &str) -> OperationResult<bool> {
+        let mut ns = self.namespace.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
+        if e.deleted {
+            return Err(STATUS_DELETE_PENDING);
+        }
+        let parent = dest.parent().ok_or(STATUS_ACCESS_DENIED)?;
+        let index = key(parent);
+        let dest_key = key(dest);
+        if e.naming_until.is_none()
+            || e.key.parent() != Some(parent)
+            || (e.is_dir() && ns.has_descendants(&dest_key))
+            || !ns
+                .listed
+                .get(&index)
+                .is_some_and(|listing| !listing.restored)
+            || ns
+                .nodes
+                .get(&dest_key)
+                .is_some_and(|other| !Arc::ptr_eq(other, node))
+        {
+            return Ok(false);
+        }
+        // A live listing that aged while the user was typing can refresh in the
+        // background. Publication still enforces the provider's no-overwrite check.
+        ns.cached(&index, true);
+        let pending = e.pending.as_mut().unwrap();
+        pending.retarget(&self.spool, dest, leaf).map_err(status)?;
+        e.resource = pending.original.clone();
+        if e.is_dir() {
+            ns.invalidate_tree(&key(&e.key));
+            ns.invalidate_tree(&dest_key);
+        }
+        ns.nodes.remove(&key(&e.key));
+        e.key = dest.to_owned();
+        e.naming_until = Some(Instant::now());
+        ns.nodes.insert(dest_key, node.clone());
+        ns.children_changed(&index);
+        Ok(true)
+    }
+
     pub(super) fn rename(&self, node: &Node, dest: &U16CStr, replace: bool) -> OperationResult<()> {
         let dest = path(dest)?;
-        let mut ns = self.parent_directory(&dest, false)?;
-        let parent = ns.lookup(dest.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
+        let unpublished = {
+            let mut e = node.entry.lock().unwrap();
+            if e.deleted {
+                return Err(STATUS_DELETE_PENDING);
+            }
+            if e.key == dest && !dest.as_os_str().is_empty() {
+                if let Some(deadline) = &mut e.naming_until {
+                    *deadline = Instant::now();
+                }
+                return Ok(());
+            }
+            e.naming_until.is_some()
+        };
+        if dest.as_os_str().is_empty() {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         let leaf = dest
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        if unpublished && self.rename_unpublished(node, &dest, leaf)? {
+            return Ok(());
+        }
+        let mut ns = self.writable_parent(&dest)?;
+        let parent = ns.lookup(dest.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
         let target = {
-            let mut parent = parent.lock().unwrap();
+            let mut parent = parent.entry.lock().unwrap();
             parent.verify_restored(self.disk.as_ref())?;
             format!("{}/{}", parent.resource.path.trim_end_matches('/'), leaf)
         };
@@ -271,22 +402,39 @@ impl Volume {
             Err(STATUS_OBJECT_NAME_NOT_FOUND) => None,
             Err(e) => return Err(e),
         };
-        let old = {
-            let mut entry = node.lock().unwrap();
+        let (old, is_directory) = {
+            let mut entry = node.entry.lock().unwrap();
             entry.verify_restored(self.disk.as_ref())?;
-            entry.key.clone()
+            (entry.key.clone(), entry.is_dir())
         };
         if old.as_os_str().is_empty() || (dest.starts_with(&old) && dest != old) {
             return Err(STATUS_ACCESS_DENIED);
         }
+        let affected: Vec<_> = if is_directory {
+            ns.nodes
+                .values()
+                .filter(|n| n.entry.lock().unwrap().key.starts_with(&old))
+                .cloned()
+                .collect()
+        } else {
+            vec![node.clone()]
+        };
+        let _contents: Vec<_> = affected
+            .iter()
+            .map(|n| n.contents.lock().unwrap())
+            .collect();
+        let _target_contents = previous
+            .as_ref()
+            .filter(|other| !affected.iter().any(|n| Arc::ptr_eq(n, other)))
+            .map(|other| other.contents.lock().unwrap());
         if let Some(other) = &previous
             && !Arc::ptr_eq(other, node)
         {
-            let mut other = other.lock().unwrap();
+            let mut other = other.entry.lock().unwrap();
             if !replace {
                 return Err(STATUS_OBJECT_NAME_COLLISION);
             }
-            if other.is_dir() {
+            if is_directory || other.is_dir() {
                 return Err(STATUS_ACCESS_DENIED);
             }
             other.publish(self).map_err(status)?;
@@ -297,20 +445,18 @@ impl Volume {
                 return Err(STATUS_FILE_INVALID);
             }
         }
-        let affected: Vec<_> = ns
-            .nodes
-            .values()
-            .filter(|n| n.lock().unwrap().key.starts_with(&old))
-            .cloned()
-            .collect();
         for n in &affected {
-            let mut e = n.lock().unwrap();
+            let mut e = n.entry.lock().unwrap();
             e.publish(self).map_err(status)?;
             if e.deleted {
+                if e.is_dir() {
+                    ns.nodes.remove(&key(&e.key));
+                    ns.invalidate(&key(e.key.parent().unwrap()));
+                }
                 return Err(STATUS_FILE_INVALID);
             }
         }
-        let source = node.lock().unwrap().resource.clone();
+        let source = node.entry.lock().unwrap().resource.clone();
         let from = &source.path;
         if *from != target {
             // Windows может разрешить замену даже для свободного имени. В этом случае
@@ -318,18 +464,18 @@ impl Volume {
             let replaced = previous
                 .as_ref()
                 .filter(|other| replace && !Arc::ptr_eq(other, node))
-                .map(|other| other.lock().unwrap().resource.clone());
+                .map(|other| other.entry.lock().unwrap().resource.clone());
             self.disk
                 .rename_entry(&source, &target, replaced.as_ref())
                 .map_err(status)?;
         }
-        if let Some(other) = previous
-            && !Arc::ptr_eq(&other, node)
+        if let Some(other) = &previous
+            && !Arc::ptr_eq(other, node)
         {
-            other.lock().unwrap().deleted = true;
+            other.entry.lock().unwrap().deleted = true;
         }
-        for node in affected {
-            let mut e = node.lock().unwrap();
+        for node in &affected {
+            let mut e = node.entry.lock().unwrap();
             ns.nodes.remove(&key(&e.key));
             let suffix = e.key.strip_prefix(&old).unwrap();
             e.key = if suffix.as_os_str().is_empty() {
@@ -341,10 +487,40 @@ impl Volume {
             e.resource.name = e.resource.path.rsplit('/').next().unwrap().into();
             ns.nodes.insert(key(&e.key), node.clone());
         }
-        ns.invalidate(&key(old.parent().unwrap()));
-        ns.invalidate(&key(dest.parent().unwrap()));
-        ns.invalidate_tree(&key(&old));
-        ns.invalidate_tree(&key(&dest));
+        let old_parent = key(old.parent().unwrap());
+        let new_parent = key(dest.parent().unwrap());
+        if is_directory {
+            ns.invalidate_tree(&key(&old));
+            ns.invalidate_tree(&key(&dest));
+        }
+        if !is_directory && source.size == Some(0) && old_parent == new_parent && previous.is_none()
+        {
+            ns.children_changed(&new_parent);
+            if let Some(listing) = ns.listed.get_mut(&new_parent) {
+                listing.refresh_requested = true;
+            }
+        } else {
+            if old_parent != new_parent {
+                ns.children_changed(&old_parent);
+            }
+            // Use the destination metadata only if the moved version is still
+            // there. An open handle must not acquire a replacement's write token.
+            let confirmed = self
+                .confirmed_metadata(&target, source.kind.clone())
+                .filter(|saved| match source.kind {
+                    Kind::Dir => saved.created == source.created,
+                    Kind::File => {
+                        saved.size == source.size
+                            && saved.identity().version == source.identity().version
+                    }
+                });
+            if let Some(saved) = confirmed {
+                node.entry.lock().unwrap().resource = saved;
+                ns.children_changed(&new_parent);
+            } else {
+                ns.invalidate(&new_parent);
+            }
+        }
         Ok(())
     }
 }

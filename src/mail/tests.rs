@@ -132,6 +132,9 @@ fn respond(
             send(socket, "201 Created", "", &[]);
         }
         "MKCOL" => {
+            if existing.is_some() {
+                return send(socket, "405 Method Not Allowed", "", &[]);
+            }
             state.files.insert(path, None);
             send(socket, "201 Created", "", &[]);
         }
@@ -316,6 +319,8 @@ fn mail_drive_reads_and_writes_through_windows() -> Result<()> {
                     0
                 );
             }
+            crate::tests::check_copy_of_cloud_only_file(&server, root)?;
+            crate::tests::check_new_folder_name(&server, root)?;
             let data = fs::read(root.join("Архив").join(LEAF))?;
             assert_eq!(data.len(), 700_003);
             let dir = root.join("Mail fixture");

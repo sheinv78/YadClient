@@ -510,9 +510,101 @@ impl CloudStorage for Disk {
     fn publish(
         &self,
         op: &crate::journal::Upload,
-        _: &Resource,
+        original: &Resource,
         payload: &std::path::Path,
     ) -> Result<Resource> {
+        // A newly created empty file can be uploaded directly with overwrite=false.
+        // A queued operation from an earlier release may already have a staging file.
+        let fresh_empty = original.kind == Kind::File
+            && original.created.is_empty()
+            && original.modified.is_empty()
+            && !original.versioned()
+            && original.size == Some(0)
+            && op.base.is_none()
+            && op.digest == "d41d8cd98f00b204e9800998ecf8427e";
+        if fresh_empty && payload.metadata()?.len() == 0 && self.resource(&op.stage)?.is_none() {
+            let upload = self.upload_new(&op.target, std::fs::File::open(payload)?);
+            match self.resource(&op.target)? {
+                Some(saved)
+                    if saved.kind == Kind::File
+                        && saved.size == Some(0)
+                        && saved.md5.as_deref() == Some(&op.digest) =>
+                {
+                    return Ok(saved);
+                }
+                // An existing target won the create race. Preserve both files using
+                // the same conflict path recorded in the durable upload manifest.
+                Some(_) if upload.is_err() => {}
+                _ => {
+                    upload?;
+                    return Err("Published empty file is not confirmed".into());
+                }
+            }
+        }
         crate::catalog::publish(self, op, payload)
     }
+}
+
+#[test]
+#[cfg(test)]
+fn new_empty_upload_is_direct_and_recovers_legacy_staging_and_conflicts() -> Result<()> {
+    use crate::{
+        journal::Upload,
+        tests::{TestRoot, fixture::Server},
+    };
+    let server = Server::new();
+    let disk = server.disk();
+    let dir = TestRoot::new();
+    let payload = dir.0.join("empty");
+    std::fs::write(&payload, [])?;
+    let op = Upload {
+        key: "New Text Document.txt".into(),
+        target: "disk:/New Text Document.txt".into(),
+        stage: "disk:/New Text Document (conflict).txt".into(),
+        base: None,
+        digest: crate::journal::copy_digest(std::io::empty(), std::io::sink())?,
+        file_id: 0,
+    };
+    let original = Resource {
+        kind: Kind::File,
+        name: "New Text Document.txt".into(),
+        path: op.target.clone(),
+        size: Some(0),
+        created: String::new(),
+        modified: String::new(),
+        revision: None,
+        md5: None,
+        etag: None,
+    };
+    server.state.lock().unwrap().fail_move = true;
+    let saved = disk.publish(&op, &original, &payload)?;
+    assert_eq!(saved.path, op.target);
+    assert_eq!(saved.md5.as_deref(), Some(op.digest.as_str()));
+    assert_eq!(server.state.lock().unwrap().requests, 4);
+    // A previous attempt may have completed before its manifest was retired.
+    assert_eq!(disk.publish(&op, &original, &payload)?.path, op.target);
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(!state.files.contains_key(&op.stage));
+        state
+            .files
+            .insert(op.target.clone(), Some(b"remote content".to_vec()));
+    }
+    assert_eq!(disk.publish(&op, &original, &payload)?.path, op.stage);
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(
+            state.files[&op.target].as_deref(),
+            Some(b"remote content".as_slice())
+        );
+        assert_eq!(state.files[&op.stage], Some(Vec::new()));
+        // Legacy manifest with its matching staging file but an absent target.
+        state.files.remove(&op.target);
+        state.fail_move = false;
+    }
+    assert_eq!(disk.publish(&op, &original, &payload)?.path, op.target);
+    let state = server.state.lock().unwrap();
+    assert!(!state.files.contains_key(&op.stage));
+    assert_eq!(state.files[&op.target], Some(Vec::new()));
+    Ok(())
 }

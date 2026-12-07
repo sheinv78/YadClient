@@ -57,7 +57,8 @@ pub fn unique_name(name: &str, suffix: &str) -> String {
     stem
 }
 
-pub fn named_resources(resources: Vec<Resource>) -> Vec<(String, Resource)> {
+pub fn named_resources(resources: Vec<Resource>) -> (Vec<(String, Resource)>, bool) {
+    let count = resources.len();
     let mut groups = HashMap::<String, Vec<(String, Resource)>>::new();
     for resource in resources {
         let name = local_name(&resource.name);
@@ -66,7 +67,8 @@ pub fn named_resources(resources: Vec<Resource>) -> Vec<(String, Resource)> {
             .or_default()
             .push((name, resource));
     }
-    let mut entries = Vec::new();
+    let has_collisions = groups.len() != count;
+    let mut entries = Vec::with_capacity(count);
     for (_, mut group) in groups {
         group.sort_by(|a, b| a.0.cmp(&b.0));
         for (index, (name, resource)) in group.into_iter().enumerate() {
@@ -78,7 +80,7 @@ pub fn named_resources(resources: Vec<Resource>) -> Vec<(String, Resource)> {
             entries.push((unique_name(&name, &suffix), resource));
         }
     }
-    entries
+    (entries, has_collisions)
 }
 
 #[cfg(test)]

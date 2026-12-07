@@ -26,6 +26,7 @@ pub struct State {
     pub expired_links: bool,
     pub fail_listing: bool,
     pub listing_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub upload_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
     pub async_writes: bool,
     pub completed_operations: usize,
@@ -73,6 +74,7 @@ impl Server {
             expired_links: false,
             fail_listing: false,
             listing_gate: None,
+            upload_gate: None,
             fail_move: false,
             async_writes: false,
             completed_operations: 0,
@@ -224,6 +226,10 @@ fn respond(
             json!({"status":"success"})
         }
         "/v1/disk/resources/upload" => {
+            if let Some((started, release)) = state.upload_gate.take() {
+                let _ = started.send(());
+                let _ = release.recv_timeout(std::time::Duration::from_secs(8));
+            }
             assert_eq!(pairs["overwrite"], "false");
             let mut link = url.join("/upload").unwrap();
             link.query_pairs_mut().append_pair("path", path);
@@ -315,10 +321,6 @@ fn respond(
             if state.fail_listing {
                 return send(stream, "503 Unavailable", "", b"");
             }
-            if let Some((started, release)) = state.listing_gate.take() {
-                let _ = started.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
             let offset = pairs["offset"].parse::<usize>().unwrap();
             state.pages.push(offset);
             let parent = path.trim_end_matches('/');
@@ -343,7 +345,24 @@ fn respond(
                     item
                 })
                 .collect::<Vec<_>>();
-            json!({"_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(2).collect::<Vec<_>>()}})
+            let page = json!({"_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(2).collect::<Vec<_>>()}});
+            if let Some((started, release)) = state.listing_gate.take() {
+                // Delay this snapshot's delivery while other requests (including
+                // uploads) can still change the server's view of the directory.
+                let mut stream = stream.try_clone().unwrap();
+                thread::spawn(move || {
+                    let _ = started.send(());
+                    let _ = release.recv_timeout(std::time::Duration::from_secs(8));
+                    send(
+                        &mut stream,
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        &serde_json::to_vec(&page).unwrap(),
+                    );
+                });
+                return;
+            }
+            page
         }
         "/v1/disk/resources" if path == "disk:/" => json!({"path":"disk:/"}),
         "/v1/disk/resources" => match state.files.get(path) {

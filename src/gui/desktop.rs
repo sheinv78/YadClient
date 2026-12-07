@@ -54,6 +54,19 @@ impl Desktop {
         &self.clouds[self.selected]
     }
 
+    pub(super) fn resume_drives(&mut self, waiting_for_driver: bool) -> Result<()> {
+        for pane in &mut self.clouds {
+            if pane.signed && pane.settings.resume && pane.cancel.is_none() && !pane.quitting {
+                if waiting_for_driver {
+                    pane.set_status(Text::WaitingForDriver);
+                } else {
+                    pane.start()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn select(&mut self, provider: Provider) {
         let index = self
             .clouds

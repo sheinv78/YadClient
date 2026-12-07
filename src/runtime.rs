@@ -16,9 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::*;
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -723,7 +721,36 @@ impl Drop for Changes {
     }
 }
 
+// A migration staged this boot only runs on the next boot. The worker leaves
+// the original timestamp intact, then removes the marker when its attempt ends.
+pub(crate) fn pending_driver_at_logon() -> Option<PathBuf> {
+    let marker = crate::driver_stage_path::directory().ok()?.join("pending");
+    let uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let boot = SystemTime::now().checked_sub(Duration::from_millis(uptime))?;
+    marker_predates_boot(&marker, boot).then_some(marker)
+}
+
+fn marker_predates_boot(marker: &Path, boot: SystemTime) -> bool {
+    fs::metadata(marker)
+        .and_then(|file| file.modified())
+        .is_ok_and(|modified| modified <= boot)
+}
+
 pub fn background(provider: Provider, letter: char) -> Result<()> {
+    // Older releases placed this same "background X:" command in the Run key.
+    // Keep explicit "run", GUI Connect, and other background letters available.
+    if let Some(marker) = pending_driver_at_logon()
+        && let Some(command) = startup_command(provider)?
+        && background_letter(provider, &command)? == Some(letter)
+    {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while marker.is_file() {
+            if Instant::now() >= deadline {
+                return Err(Text::WaitingForDriver.into());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
     let instance = crate::instance::Instance::profile(provider)?;
     if instance.running()? {
         return Err(Text::AppRunning.into());
@@ -928,4 +955,28 @@ pub fn uninstall_cleanup() -> Result<()> {
         cleanup_startup(provider)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_mounts_wait_only_across_the_staged_reboot() -> Result<()> {
+        let marker = std::env::temp_dir().join(format!(
+            "yadclient-driver-pending-{}",
+            crate::journal::unique_id()?
+        ));
+        fs::write(&marker, b"")?;
+        let staged = fs::metadata(&marker)?.modified()?;
+        let earlier_boot = staged - Duration::from_secs(30);
+        let later_boot = staged + Duration::from_secs(30);
+        let same_boot = marker_predates_boot(&marker, earlier_boot);
+        let after_reboot = marker_predates_boot(&marker, later_boot);
+        fs::remove_file(&marker)?;
+        assert!(!same_boot);
+        assert!(after_reboot);
+        assert!(!marker_predates_boot(&marker, later_boot));
+        Ok(())
+    }
 }

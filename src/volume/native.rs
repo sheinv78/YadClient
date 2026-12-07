@@ -81,7 +81,7 @@ extern "C" fn yad_lookup(v: &Volume, name: *const u16, attrs: &mut u32) -> i32 {
     operation(|| {
         let path = path(unsafe { U16CStr::from_ptr_str(name) })?;
         let node = v.lookup(&path)?;
-        *attrs = v.info(&node.lock().unwrap())?.attributes;
+        *attrs = v.info(&node.entry.lock().unwrap())?.attributes;
         Ok(())
     })
 }
@@ -113,14 +113,14 @@ extern "C" fn yad_close(v: &Volume, handle: *mut Node) {
             .unwrap()
             .remove(&(handle as usize))
             .ok_or(STATUS_INVALID_HANDLE)?;
-        node.lock().unwrap().handles -= 1;
+        node.entry.lock().unwrap().handles -= 1;
         Ok(())
     });
 }
 #[unsafe(no_mangle)]
 extern "C" fn yad_info(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
     operation(|| {
-        *info = v.info(&node.lock().unwrap())?;
+        *info = v.info(&node.entry.lock().unwrap())?;
         Ok(())
     })
 }
@@ -168,7 +168,7 @@ extern "C" fn yad_write(
             unsafe { slice::from_raw_parts(buffer, len as usize) }
         };
         *count = v.write(node, offset, bytes, append != 0, constrained != 0)?;
-        *info = v.info(&node.lock().unwrap())?;
+        *info = v.info(&node.entry.lock().unwrap())?;
         Ok(())
     })
 }
@@ -182,7 +182,7 @@ extern "C" fn yad_resize(
 ) -> i32 {
     operation(|| {
         v.resize(node, size, allocation != 0)?;
-        *info = v.info(&node.lock().unwrap())?;
+        *info = v.info(&node.entry.lock().unwrap())?;
         Ok(())
     })
 }
@@ -190,7 +190,7 @@ extern "C" fn yad_resize(
 extern "C" fn yad_flush(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
     operation(|| {
         v.flush(node)?;
-        *info = v.info(&node.lock().unwrap())?;
+        *info = v.info(&node.entry.lock().unwrap())?;
         Ok(())
     })
 }
@@ -218,9 +218,57 @@ extern "C" fn yad_space(v: &Volume, total: &mut u64, free: &mut u64) -> i32 {
     })
 }
 #[unsafe(no_mangle)]
+extern "C" fn yad_find_entry(
+    v: &Volume,
+    parent: &Node,
+    name: *const u16,
+    info: &mut FileInfo,
+    output: *mut u16,
+    length: &mut u16,
+) -> i32 {
+    operation(|| {
+        let name = unsafe { U16CStr::from_ptr_str(name) }
+            .to_string()
+            .map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+        let path = parent.entry.lock().unwrap().key.clone();
+        let ns = v.directory(&path, true)?;
+        let child = match name.as_str() {
+            "." | ".." if path.as_os_str().is_empty() => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
+            "." => parent.clone(),
+            ".." => ns.lookup(path.parent().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?)?,
+            leaf if leaf.is_empty() || leaf.contains(['\\', '/', ':']) => {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            leaf => ns.lookup(&path.join(leaf))?,
+        };
+        drop(ns);
+        let entry = child.entry.lock().unwrap();
+        if entry.deleted {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        let canonical = match name.as_str() {
+            "." | ".." => name.as_str(),
+            _ => entry
+                .key
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(STATUS_OBJECT_NAME_INVALID)?,
+        };
+        let canonical: Vec<_> = canonical.encode_utf16().collect();
+        // The WinFsp callback reserves exactly 255 WCHARs, without a terminator.
+        if canonical.len() > 255 {
+            return Err(STATUS_NAME_TOO_LONG);
+        }
+        *info = v.info(&entry)?;
+        unsafe { ptr::copy_nonoverlapping(canonical.as_ptr(), output, canonical.len()) };
+        *length = canonical.len() as u16;
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
 extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *mut c_void) -> i32 {
     operation(|| {
-        let parent = node.lock().unwrap().key.clone();
+        let parent = node.entry.lock().unwrap().key.clone();
         let ns = v.directory(&parent, true)?;
         let mut entries = std::collections::BTreeMap::new();
         if let Some(up) = parent.parent() {
@@ -250,7 +298,7 @@ extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *
         for (index, child) in
             entries.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
         {
-            let entry = child.lock().unwrap();
+            let entry = child.entry.lock().unwrap();
             if entry.deleted {
                 continue;
             }
@@ -271,4 +319,64 @@ extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{TestRoot, fixture::Server};
+
+    #[test]
+    fn exact_directory_queries_return_the_display_name_and_existing_file_index() -> Result<()> {
+        let server = Server::new();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .insert("disk:/Архив/A:🦔.txt".into(), Some(Vec::new()));
+        let storage = TestRoot::new();
+        let v = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+        let root = v.lookup(Path::new("")).unwrap();
+        let folder = v.lookup(Path::new("Архив")).unwrap();
+        let alias = v.lookup(&Path::new("Архив").join("A%3A🦔.txt")).unwrap();
+        let requests = server.state.lock().unwrap().requests;
+        let find = |dir: &Node, name: &str| {
+            let mut output = [0; 255];
+            let mut length = 0;
+            let mut info = FileInfo::default();
+            let code = yad_find_entry(
+                &v,
+                dir,
+                crate::wide(name).as_ptr(),
+                &mut info,
+                output.as_mut_ptr(),
+                &mut length,
+            );
+            if code != STATUS_SUCCESS {
+                return Err(code);
+            }
+            Ok((
+                String::from_utf16(&output[..usize::from(length)]).unwrap(),
+                info.index,
+            ))
+        };
+        assert_eq!(
+            find(&folder, "a%3a🦔.TXT").unwrap(),
+            ("A%3A🦔.txt".into(), alias.entry.lock().unwrap().id)
+        );
+        assert_eq!(
+            find(&folder, ".").unwrap(),
+            (".".into(), folder.entry.lock().unwrap().id)
+        );
+        assert_eq!(
+            find(&folder, "..").unwrap(),
+            ("..".into(), root.entry.lock().unwrap().id)
+        );
+        assert_eq!(find(&root, "."), Err(STATUS_OBJECT_NAME_NOT_FOUND));
+        assert_eq!(find(&root, ".."), Err(STATUS_OBJECT_NAME_NOT_FOUND));
+        assert_eq!(find(&root, "absent.txt"), Err(STATUS_OBJECT_NAME_NOT_FOUND));
+        assert_eq!(server.state.lock().unwrap().requests, requests);
+        Ok(())
+    }
 }

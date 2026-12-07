@@ -21,6 +21,7 @@ extern NTSTATUS yad_remove(void *, void *);
 extern NTSTATUS yad_rename(void *, void *, PCWSTR, BOOLEAN);
 extern void yad_close(void *, void *);
 extern NTSTATUS yad_directory(void *, void *, PCWSTR, void *);
+extern NTSTATUS yad_find_entry(void *, void *, PCWSTR, FSP_FSCTL_FILE_INFO *, PWSTR, UINT16 *);
 extern NTSTATUS yad_space(void *, UINT64 *, UINT64 *);
 
 static MountData *data(FSP_FILE_SYSTEM *fs) { return fs->UserContext; }
@@ -65,6 +66,19 @@ static NTSTATUS overwrite(FSP_FILE_SYSTEM *fs, PVOID handle, UINT32 attrs, BOOLE
 }
 static NTSTATUS file_info(FSP_FILE_SYSTEM *fs, PVOID handle, FSP_FSCTL_FILE_INFO *info) {
     return yad_info(data(fs)->volume, handle, info);
+}
+static NTSTATUS set_basic_info(FSP_FILE_SYSTEM *fs, PVOID handle, UINT32 attrs, UINT64 created,
+    UINT64 accessed, UINT64 written, UINT64 changed, FSP_FSCTL_FILE_INFO *info) {
+    NTSTATUS result = file_info(fs, handle, info);
+    if (!NT_SUCCESS(result)) return result;
+    /* CopyFile passes the source's recall hint to the new file. Availability is
+       determined by the destination's local data and must not be copied. */
+    if ((attrs != INVALID_FILE_ATTRIBUTES &&
+         ((attrs ^ info->FileAttributes) & ~FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) ||
+        (created && created != info->CreationTime) || (accessed && accessed != info->LastAccessTime) ||
+        (written && written != info->LastWriteTime) || (changed && changed != info->ChangeTime))
+        return STATUS_INVALID_DEVICE_REQUEST;
+    return STATUS_SUCCESS;
 }
 static NTSTATUS read_file(FSP_FILE_SYSTEM *fs, PVOID handle, PVOID buffer, UINT64 offset,
     ULONG length, PULONG count) {
@@ -117,12 +131,19 @@ static NTSTATUS directory(FSP_FILE_SYSTEM *fs, PVOID handle, PWSTR pattern, PWST
     if (NT_SUCCESS(result)) FspFileSystemAddDirInfo(NULL, buffer, length, count);
     return result;
 }
+static NTSTATUS dir_info_by_name(FSP_FILE_SYSTEM *fs, PVOID parent, PWSTR name, FSP_FSCTL_DIR_INFO *entry) {
+    UINT16 length;
+    NTSTATUS result = yad_find_entry(data(fs)->volume, parent, name, &entry->FileInfo, entry->FileNameBuf, &length);
+    if (NT_SUCCESS(result)) entry->Size = (UINT16)(sizeof *entry + length * sizeof(WCHAR));
+    return result;
+}
 
 static FSP_FILE_SYSTEM_INTERFACE operations = {
     .GetVolumeInfo = volume_info, .GetSecurityByName = by_name, .Create = create, .Open = open_file,
     .Overwrite = overwrite, .Cleanup = cleanup, .Close = close_file, .Read = read_file,
-    .Write = write_file, .Flush = flush, .GetFileInfo = file_info, .SetFileSize = resize,
-    .CanDelete = can_delete, .Rename = rename_file, .GetSecurity = security, .ReadDirectory = directory
+    .Write = write_file, .Flush = flush, .GetFileInfo = file_info, .SetBasicInfo = set_basic_info, .SetFileSize = resize,
+    .CanDelete = can_delete, .Rename = rename_file, .GetSecurity = security, .ReadDirectory = directory,
+    .GetDirInfoByName = dir_info_by_name
 };
 
 static NTSTATUS owner_security(PSECURITY_DESCRIPTOR *result) {
@@ -154,6 +175,7 @@ NTSTATUS yad_mount(void *volume, WCHAR letter, PCWSTR label, UINT32 serial, FSP_
     params.UnicodeOnDisk = 1;
     params.PersistentAcls = 1;
     params.UmFileContextIsUserContext2 = 1;
+    params.PassQueryDirectoryFileName = 1;
     params.FlushAndPurgeOnCleanup = 1;
     wcscpy_s(params.FileSystemName, _countof(params.FileSystemName), L"YadClient");
     MountData *mount = calloc(1, sizeof *mount);

@@ -228,7 +228,7 @@ impl Sync {
             if stopped() {
                 return Err("Sync interrupted".into());
             }
-            let mut children = names::named_resources(disk.list(&path)?);
+            let (mut children, _) = names::named_resources(disk.list(&path)?);
             children.sort_by(|a, b| {
                 let rank = |r: &Resource| !preferred.contains_key(r.path.as_str());
                 rank(&a.1)

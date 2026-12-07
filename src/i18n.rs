@@ -135,6 +135,7 @@ messages! {
     SignInToConnect => ("Войдите в Яндекс, чтобы подключить диск.", "Sign in to Yandex to connect your drive."),
     Connecting => ("Подключаемся к Яндекс Диску…", "Connecting to Yandex Disk…"),
     Finishing => ("Завершаем текущую операцию…", "Finishing the current operation…"),
+    WaitingForDriver => ("Ожидаем завершения установки WinFsp…", "Waiting for WinFsp setup to finish…"),
     GrantAccess => ("Разрешите доступ на странице Яндекса и введите полученный код.", "Allow access in your browser and enter the code from Yandex."),
     CheckingAccess => ("Проверяем доступ к файлам Яндекс Диска…", "Checking access to your Yandex Disk files…"),
     FinishingSignIn => ("Завершаем вход…", "Finishing sign-in…"),

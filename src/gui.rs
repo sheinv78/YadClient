@@ -998,11 +998,8 @@ fn run() -> Result<()> {
     if !startup {
         tray::show(window);
     }
-    for pane in &mut app.clouds {
-        if pane.signed && pane.settings.resume {
-            pane.start()?;
-        }
-    }
+    let mut pending_driver = runtime::pending_driver_at_logon();
+    app.resume_drives(pending_driver.is_some())?;
     // Если Проводник ещё запускается, повторяем добавление значка по таймеру.
     unsafe {
         SetTimer(window, 1, 5000, None);
@@ -1016,7 +1013,21 @@ fn run() -> Result<()> {
         if got == 0 {
             break;
         }
-        let result = if msg.hwnd == window && msg.message == ACTION {
+        let result = if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam == 1 {
+            if !app.tray.added {
+                app.update_tray();
+            }
+            // Keep the window and Connect usable while automatic mounts wait.
+            if pending_driver
+                .as_ref()
+                .is_some_and(|marker| !marker.is_file())
+            {
+                pending_driver = None;
+                app.resume_drives(false)
+            } else {
+                Ok(())
+            }
+        } else if msg.hwnd == window && msg.message == ACTION {
             app.action(msg.wParam as i32)
         } else if msg.hwnd == window && msg.message == SELECT_PROVIDER {
             if let Some(provider) = Provider::ALL.get(msg.wParam) {
@@ -1025,9 +1036,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         } else {
-            if msg.hwnd == window && msg.message == WM_TIMER && !app.tray.added {
-                app.update_tray();
-            } else if msg.message != WAKE && unsafe { IsDialogMessageW(window, &msg) } == 0 {
+            if msg.message != WAKE && unsafe { IsDialogMessageW(window, &msg) } == 0 {
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);

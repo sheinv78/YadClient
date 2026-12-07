@@ -9,6 +9,136 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+fn find_exact_name(path: &Path) -> io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let mut data = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::uninit();
+    let handle = unsafe { FindFirstFileW(wide(path).as_ptr(), data.as_mut_ptr()) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { FindClose(handle) };
+    let data = unsafe { data.assume_init() };
+    let end = data.cFileName.iter().position(|&c| c == 0).unwrap();
+    Ok(std::ffi::OsString::from_wide(&data.cFileName[..end]))
+}
+
+fn check_new_document_during_upload(server: &Server, root: &Path) -> Result<()> {
+    let placeholder = root.join("Новый текстовый документ.txt");
+    let name = "Итоговое имя.txt";
+    let path = root.join(name);
+    let (started, uploading) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    server.state.lock().unwrap().upload_gate = Some((started, wait));
+    drop(fs::File::create_new(&placeholder)?);
+    assert_eq!(
+        find_exact_name(&placeholder)?,
+        placeholder.file_name().unwrap()
+    );
+    // Explorer commits the edited name after the user can already see the icon.
+    fs::rename(&placeholder, &path)?;
+    assert!(!placeholder.try_exists()?);
+    uploading.recv_timeout(Duration::from_secs(5))?;
+    // The test server holds the first upload link. Explorer must still be able
+    // to see and reopen the new file and query unrelated names in this folder.
+    let probe = || -> Result<()> {
+        assert_eq!(fs::metadata(&path)?.len(), 0);
+        assert_eq!(fs::File::open(&path)?.metadata()?.len(), 0);
+        assert_eq!(find_exact_name(&root.join(name.to_uppercase()))?, name);
+        assert_eq!(
+            find_exact_name(&root.join("missing.txt"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(fs::metadata(root.join("untouched.txt"))?.is_file());
+        assert!(fs::read_dir(root)?.any(|entry| entry.is_ok_and(|e| e.file_name() == name)));
+        Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let (done, result) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = done.send(probe());
+        });
+        let observed = result.recv_timeout(Duration::from_secs(3));
+        let _ = release.send(());
+        observed??;
+        Ok(())
+    })?;
+    let remote = format!("disk:/{name}");
+    wait_for(Duration::from_secs(5), || {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get(&remote)
+            .is_some_and(|f| f.as_deref() == Some(&[]))
+    })?;
+    // The same name must keep working after the upload is acknowledged.
+    assert_eq!(find_exact_name(&path)?, name);
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("disk:/Новый текстовый документ.txt")
+    );
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+pub(crate) fn check_copy_of_cloud_only_file(server: &Server, root: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    let source = root.join("Архив").join(LEAF);
+    let dest = root.join("копия.bin");
+    let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
+    assert_ne!(
+        fs::metadata(&source)?.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        0
+    );
+    assert_eq!(fs::copy(&source, &dest)?, expected.len() as u64);
+    assert_eq!(fs::read(&dest)?, expected);
+    wait_for(Duration::from_secs(8), || {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get("disk:/копия.bin")
+            .is_some_and(|data| data.as_ref() == Some(&expected))
+    })?;
+    fs::remove_file(dest)?;
+    Ok(())
+}
+
+pub(crate) fn check_new_folder_name(server: &Server, root: &Path) -> Result<()> {
+    let placeholder = root.join("Новая папка");
+    let final_path = root.join("Проект");
+    fs::create_dir(&placeholder)?;
+    assert!(fs::read_dir(&placeholder)?.next().is_none());
+    fs::rename(&placeholder, &final_path)?;
+    assert!(!placeholder.try_exists()?);
+    assert!(fs::metadata(&final_path)?.is_dir());
+    wait_for(Duration::from_secs(8), || {
+        server.state.lock().unwrap().files.get("disk:/Проект") == Some(&None)
+    })?;
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("disk:/Новая папка")
+    );
+    fs::remove_dir(final_path)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "mounts a temporary WinFsp volume in the current Windows session"]
 fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
@@ -59,6 +189,9 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                     slow.join().unwrap()?;
                     Ok(())
                 })?;
+                check_new_document_during_upload(&server, &root)?;
+                check_new_folder_name(&server, &root)?;
+                check_copy_of_cloud_only_file(&server, &root)?;
                 let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
                 assert_eq!(fs::read(root.join("Архив").join(LEAF))?, expected);
                 fs::write(root.join("write.txt"), b"a document")?;

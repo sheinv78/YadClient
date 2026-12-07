@@ -6,8 +6,395 @@ use crate::tests::{
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 fn requires_recall(volume: &Volume, node: &Node) -> bool {
-    volume.info(&node.lock().unwrap()).unwrap().attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    volume.info(&node.entry.lock().unwrap()).unwrap().attributes
+        & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
         != 0
+}
+
+#[test]
+fn confirmed_mutations_keep_warm_siblings_and_moved_file_metadata() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let root = Path::new("");
+    drop(volume.directory(root, false).unwrap());
+    let folder = Path::new("Архив");
+    drop(volume.directory(folder, false).unwrap());
+    let pages = server.state.lock().unwrap().pages.len();
+    let (dir, _) = volume
+        .open(&U16CString::from_str("test-dir")?, true, 1)
+        .unwrap();
+    dir.entry.lock().unwrap().handles -= 1;
+    volume.retry(true)?;
+    assert_eq!(
+        dir.entry.lock().unwrap().resource,
+        volume.disk.resource("disk:/test-dir")?.unwrap()
+    );
+    let (file, _) = volume
+        .open(&U16CString::from_str("untouched.txt")?, false, 0)
+        .unwrap();
+    let moved = folder.join("moved.txt");
+    volume
+        .rename(&file, &U16CString::from_os_str(&moved)?, false)
+        .unwrap();
+    assert_eq!(
+        file.entry.lock().unwrap().resource,
+        volume.disk.resource("disk:/Архив/moved.txt")?.unwrap()
+    );
+    assert!(matches!(
+        volume.lookup(Path::new("untouched.txt")),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert!(Arc::ptr_eq(&file, &volume.lookup(&moved).unwrap()));
+    volume
+        .remove(&mut volume.namespace.lock().unwrap(), &file)
+        .unwrap();
+    assert!(matches!(
+        volume.lookup(&moved),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert!(volume.lookup(Path::new("empty.txt")).is_ok());
+    assert!(volume.lookup(&folder.join(LEAF)).is_ok());
+    assert_eq!(server.state.lock().unwrap().pages.len(), pages);
+    Ok(())
+}
+
+#[test]
+fn new_directory_can_be_browsed_and_named_before_any_cloud_request() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    drop(volume.directory(Path::new(""), false).unwrap());
+    let before = server.state.lock().unwrap().requests;
+    let (dir, _) = volume
+        .open(&U16CString::from_str("New folder")?, true, 1)
+        .unwrap();
+    drop(volume.directory(Path::new("New folder"), true).unwrap());
+    volume
+        .rename(&dir, &U16CString::from_str("Project")?, false)
+        .unwrap();
+    assert!(matches!(
+        volume.lookup(Path::new("New folder")),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert!(volume.lookup(Path::new("Project")).is_ok());
+    assert_eq!(server.state.lock().unwrap().requests, before);
+    drop(volume);
+
+    let resumed = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    resumed.retry(false)?;
+    assert_eq!(pending_count(&storage.0, "fixture")?, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.files.get("disk:/Project"), Some(&None));
+    assert!(!state.files.contains_key("disk:/New folder"));
+    Ok(())
+}
+
+#[test]
+fn directory_with_open_handle_syncs_and_does_not_replace_a_racing_file() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let (dir, _) = volume
+        .open(&U16CString::from_str("project")?, true, 1)
+        .unwrap();
+    let conflict_path = {
+        let mut e = dir.entry.lock().unwrap();
+        e.naming_until = Some(Instant::now());
+        e.pending.as_ref().unwrap().local_staging_name()
+    };
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/project".into(), Some(b"keep".to_vec()));
+    assert_eq!(volume.retry(false)?, Progress::Current);
+    assert!(dir.entry.lock().unwrap().deleted);
+    assert!(
+        volume
+            .lookup(&conflict_path)
+            .unwrap()
+            .entry
+            .lock()
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/project"].as_deref(),
+        Some(&b"keep"[..])
+    );
+    Ok(())
+}
+
+#[test]
+fn first_child_needs_an_owned_parent_and_cancelling_a_new_folder_is_local() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let name = U16CString::from_str("New folder")?;
+    let (local, _) = volume.open(&name, true, 1).unwrap();
+    let before = server.state.lock().unwrap().requests;
+    volume.can_delete(&local).unwrap();
+    volume
+        .remove(&mut volume.namespace.lock().unwrap(), &local)
+        .unwrap();
+    assert_eq!(server.state.lock().unwrap().requests, before);
+    assert_eq!(pending_count(&storage.0, "fixture")?, 0);
+
+    let (dir, _) = volume.open(&name, true, 1).unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/New folder".into(), None);
+    let child = U16CString::from_str(r"New folder\child.txt")?;
+    assert!(matches!(
+        volume.open(&child, true, 0),
+        Err(STATUS_OBJECT_NAME_COLLISION)
+    ));
+    assert!(dir.entry.lock().unwrap().deleted);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("disk:/New folder")
+    );
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("disk:/New folder/child.txt")
+    );
+
+    volume.open(&U16CString::from_str("own")?, true, 1).unwrap();
+    let (child, _) = volume
+        .open(&U16CString::from_str(r"own\child.txt")?, true, 0)
+        .unwrap();
+    child.entry.lock().unwrap().handles -= 1;
+    volume.retry(true)?;
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("disk:/own/child.txt")
+    );
+    Ok(())
+}
+
+#[test]
+fn delete_preserves_a_changed_version_and_reassigns_colliding_names_after_success() -> Result<()> {
+    let server = Server::new();
+    {
+        let mut state = server.state.lock().unwrap();
+        state
+            .files
+            .insert("disk:/A.txt".into(), Some(b"upper".to_vec()));
+        state
+            .files
+            .insert("disk:/a.txt".into(), Some(b"lower".to_vec()));
+    }
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let changed = volume.lookup(Path::new("untouched.txt")).unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/untouched.txt".into(), Some(b"updated".to_vec()));
+    assert!(
+        volume
+            .remove(&mut volume.namespace.lock().unwrap(), &changed)
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(
+        &changed,
+        &volume.lookup(Path::new("untouched.txt")).unwrap()
+    ));
+    let upper = volume.lookup(Path::new("A.txt")).unwrap();
+    volume
+        .remove(&mut volume.namespace.lock().unwrap(), &upper)
+        .unwrap();
+    let lower = volume.lookup(Path::new("a.txt")).unwrap();
+    assert_eq!(lower.entry.lock().unwrap().resource.path, "disk:/a.txt");
+    assert!(matches!(
+        volume.lookup(Path::new("a.txt~1")),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert_eq!(server.state.lock().unwrap().trash.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn explorer_commits_the_empty_document_name_locally_and_recovers_it() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let original = U16CString::from_str("New Text Document.txt")?;
+    let dest = U16CString::from_str("Notes.txt")?;
+    let (node, _) = volume.open(&original, true, 0).unwrap();
+    node.entry.lock().unwrap().handles -= 1;
+    let before = server.state.lock().unwrap().requests;
+    assert_eq!(volume.retry(false)?, Progress::Syncing);
+    assert_eq!(
+        volume.rename(&node, &U16CString::from_str("untouched.txt")?, false),
+        Err(STATUS_OBJECT_NAME_COLLISION)
+    );
+    volume
+        .namespace
+        .lock()
+        .unwrap()
+        .listed
+        .get_mut("")
+        .unwrap()
+        .checked = Instant::now() - MAX_DIRECTORY_AGE;
+    volume.rename(&node, &dest, false).unwrap();
+    volume.rename(&node, &dest, false).unwrap();
+    assert!(Arc::ptr_eq(
+        &volume.lookup(Path::new("Notes.txt")).unwrap(),
+        &node
+    ));
+    assert!(matches!(
+        volume.lookup(Path::new("New Text Document.txt")),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    assert_eq!(server.state.lock().unwrap().requests, before);
+    drop(volume);
+
+    let resumed = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    assert_eq!(pending_count(&storage.0, "fixture")?, 1);
+    assert_eq!(resumed.retry(false)?, Progress::Current);
+    let state = server.state.lock().unwrap();
+    assert!(!state.files.contains_key("disk:/New Text Document.txt"));
+    assert_eq!(state.files["disk:/Notes.txt"].as_deref(), Some(&[][..]));
+    assert_eq!(pending_count(&storage.0, "fixture")?, 0);
+    Ok(())
+}
+
+#[test]
+fn failed_name_commit_keeps_the_old_name_and_writing_publishes_without_delay() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let (node, _) = volume
+        .open(&U16CString::from_str("New.txt")?, true, 0)
+        .unwrap();
+    let manifest = std::fs::read_dir(&volume.spool)?
+        .filter_map(|f| f.ok().map(|f| f.path()))
+        .find(|f| f.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    // A failed journal write must leave Explorer and crash recovery in agreement.
+    let temp = manifest.with_extension("new");
+    std::fs::create_dir(&temp)?;
+    assert!(
+        volume
+            .rename(&node, &U16CString::from_str("Other.txt")?, false)
+            .is_err()
+    );
+    assert_eq!(Pending::load(&volume.spool)?[0].key, Path::new("New.txt"));
+    assert!(Arc::ptr_eq(
+        &volume.lookup(Path::new("New.txt")).unwrap(),
+        &node
+    ));
+    std::fs::remove_dir(temp)?;
+    assert_eq!(volume.write(&node, 0, b"saved", false, false), Ok(5));
+    node.entry.lock().unwrap().handles -= 1;
+    assert_eq!(volume.retry(false)?, Progress::Current);
+    assert_eq!(
+        server.state.lock().unwrap().files["disk:/New.txt"].as_deref(),
+        Some(&b"saved"[..])
+    );
+    Ok(())
+}
+
+#[test]
+fn accepted_default_name_and_expired_naming_window_publish_without_an_edit() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    for (name, accept_default) in [("default.txt", true), ("expired.txt", false)] {
+        let name_w = U16CString::from_str(name)?;
+        let (node, _) = volume.open(&name_w, true, 0).unwrap();
+        node.entry.lock().unwrap().handles -= 1;
+        if accept_default {
+            volume.rename(&node, &name_w, false).unwrap();
+        } else {
+            node.entry.lock().unwrap().naming_until = Some(Instant::now());
+        }
+        volume.retry(false)?;
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .contains_key(&format!("disk:/{name}"))
+        );
+        let next = format!("late-{name}");
+        let pages = server.state.lock().unwrap().pages.len();
+        volume
+            .rename(&node, &U16CString::from_str(&next)?, false)
+            .unwrap();
+        assert!(volume.lookup(Path::new(&next)).is_ok());
+        assert!(matches!(
+            volume.lookup(Path::new(name)),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        ));
+        assert_eq!(server.state.lock().unwrap().pages.len(), pages);
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_root_snapshot_cannot_erase_an_acknowledged_new_document() -> Result<()> {
+    let server = Server::new();
+    server.state.lock().unwrap().files.clear();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    drop(volume.directory(Path::new(""), true).unwrap());
+    let path = Path::new("new.txt");
+    let (node, _) = volume
+        .open(&U16CString::from_str("new.txt")?, true, 0)
+        .unwrap();
+    node.entry.lock().unwrap().handles -= 1;
+    volume
+        .namespace
+        .lock()
+        .unwrap()
+        .listed
+        .get_mut("")
+        .unwrap()
+        .refresh_requested = true;
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    server.state.lock().unwrap().listing_gate = Some((started, gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let listing = scope.spawn(|| volume.refresh_requested_directory());
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        volume.retry(true)?;
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .contains_key("disk:/new.txt")
+        );
+        release.send(())?;
+        listing.join().unwrap();
+        Ok(())
+    })?;
+    assert!(Arc::ptr_eq(&volume.lookup(path).unwrap(), &node));
+    assert!(node.entry.lock().unwrap().pending.is_none());
+    Ok(())
 }
 
 #[test]
@@ -28,10 +415,14 @@ fn familiar_folders_open_after_reconnect_and_refresh_without_leaking_between_acc
     };
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
     let stale = volume.lookup(&path).unwrap();
-    assert!(stale.lock().unwrap().restored);
+    assert!(stale.entry.lock().unwrap().restored);
     assert_eq!(server.state.lock().unwrap().requests, before);
     assert_eq!(
-        stale.lock().unwrap().verify_restored(volume.disk.as_ref()),
+        stale
+            .entry
+            .lock()
+            .unwrap()
+            .verify_restored(volume.disk.as_ref()),
         Err(STATUS_FILE_INVALID)
     );
     for _ in 0..2 {
@@ -89,7 +480,7 @@ fn recall_tracks_local_availability_and_remote_version() -> Result<()> {
     assert!(recalls(&volume.lookup(path).unwrap()));
     // Одна дата изменения не позволяет безопасно переиспользовать сохранённые данные.
     {
-        let mut entry = node.lock().unwrap();
+        let mut entry = node.entry.lock().unwrap();
         entry.resource.md5 = None;
         entry.resource.revision = None;
         entry.resource.etag = None;

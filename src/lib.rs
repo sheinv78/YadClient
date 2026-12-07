@@ -3,6 +3,7 @@ mod cloud;
 mod credentials;
 mod disk;
 mod drive;
+mod driver_stage_path;
 mod i18n;
 mod installer;
 mod instance;
