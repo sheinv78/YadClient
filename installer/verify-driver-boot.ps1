@@ -21,7 +21,7 @@ $fixture = Join-Path $fixtureDir 'migration.exe'
 function Get-ProductCode([string]$Msi) {
     $db = $installer.OpenDatabase($Msi, 0)
     $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductCode'")
-    $view.Execute()
+    $null = $view.Execute()
     $view.Fetch().StringData(1)
 }
 function New-MigrationFixture {
