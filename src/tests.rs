@@ -40,7 +40,9 @@ fn check_new_document_during_upload(server: &Server, root: &Path) -> Result<()> 
     // Explorer commits the edited name after the user can already see the icon.
     fs::rename(&placeholder, &path)?;
     assert!(!placeholder.try_exists()?);
-    uploading.recv_timeout(Duration::from_secs(5))?;
+    uploading
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("Upload link was not requested: {e}"))?;
     // The test server holds the first upload link. Explorer must still be able
     // to see and reopen the new file and query unrelated names in this folder.
     let probe = || -> Result<()> {
@@ -64,7 +66,7 @@ fn check_new_document_during_upload(server: &Server, root: &Path) -> Result<()> 
         });
         let observed = result.recv_timeout(Duration::from_secs(3));
         let _ = release.send(());
-        observed??;
+        observed.map_err(|e| format!("Explorer metadata probe blocked during upload: {e}"))??;
         Ok(())
     })?;
     let remote = format!("disk:/{name}");
@@ -147,6 +149,12 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
     let letter = drive::preferred();
     let root = drive::Drive::path(letter);
     for pass in 0..2 {
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        if pass == 0 {
+            // Windows can browse a newly mounted volume before our first read.
+            server.state.lock().unwrap().listing_gate = Some(("disk:/Архив", started, gate));
+        }
         let (ready, mounted) = std::sync::mpsc::channel();
         let (quit, stop) = std::sync::mpsc::channel();
         let dir = storage.0.clone();
@@ -170,14 +178,13 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
             mounted.recv_timeout(Duration::from_secs(20))?;
             if pass == 0 {
                 let _ = fs::read_dir(&root)?.collect::<io::Result<Vec<_>>>()?;
-                let (started, waiting) = std::sync::mpsc::channel();
-                let (release, gate) = std::sync::mpsc::channel();
-                server.state.lock().unwrap().listing_gate = Some((started, gate));
                 std::thread::scope(|scope| -> Result<()> {
                     let dir = root.join("Архив");
                     let slow =
                         scope.spawn(move || fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>());
-                    waiting.recv_timeout(Duration::from_secs(3))?;
+                    waiting
+                        .recv_timeout(Duration::from_secs(3))
+                        .map_err(|e| format!("Archive listing was not requested: {e}"))?;
                     let (done, ready) = std::sync::mpsc::channel();
                     let sibling = root.join("uncached-probe.txt");
                     scope.spawn(move || {
@@ -185,7 +192,9 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                     });
                     let response = ready.recv_timeout(Duration::from_secs(2));
                     release.send(())?;
-                    assert!(!response??);
+                    assert!(!response.map_err(|e| format!(
+                        "Sibling lookup blocked during directory listing: {e}"
+                    ))??);
                     slow.join().unwrap()?;
                     Ok(())
                 })?;

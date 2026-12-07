@@ -375,7 +375,7 @@ fn stale_root_snapshot_cannot_erase_an_acknowledged_new_document() -> Result<()>
         .refresh_requested = true;
     let (started, waiting) = std::sync::mpsc::channel();
     let (release, gate) = std::sync::mpsc::channel();
-    server.state.lock().unwrap().listing_gate = Some((started, gate));
+    server.state.lock().unwrap().listing_gate = Some(("disk:/", started, gate));
     std::thread::scope(|scope| -> Result<()> {
         let listing = scope.spawn(|| volume.refresh_requested_directory());
         waiting.recv_timeout(Duration::from_secs(3))?;
@@ -524,7 +524,7 @@ fn a_slow_first_listing_leaves_cached_folders_responsive_and_shares_the_request(
     let (release, gate) = std::sync::mpsc::channel();
     let before = {
         let mut state = server.state.lock().unwrap();
-        state.listing_gate = Some((started, gate));
+        state.listing_gate = Some(("disk:/Архив", started, gate));
         state.requests
     };
     std::thread::scope(|scope| {

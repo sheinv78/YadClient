@@ -25,7 +25,11 @@ pub struct State {
     pub listing_links: bool,
     pub expired_links: bool,
     pub fail_listing: bool,
-    pub listing_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    pub listing_gate: Option<(
+        &'static str,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     pub upload_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
     pub async_writes: bool,
@@ -154,6 +158,25 @@ pub fn send(socket: &mut TcpStream, status: &str, extra: &str, bytes: &[u8]) {
     let _ = socket.write_all(bytes);
 }
 
+fn delayed_json(
+    stream: &TcpStream,
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    value: Value,
+) {
+    let mut stream = stream.try_clone().unwrap();
+    thread::spawn(move || {
+        let _ = started.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(8));
+        send(
+            &mut stream,
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            &serde_json::to_vec(&value).unwrap(),
+        );
+    });
+}
+
 fn respond(
     stream: &mut TcpStream,
     method: &str,
@@ -226,14 +249,15 @@ fn respond(
             json!({"status":"success"})
         }
         "/v1/disk/resources/upload" => {
-            if let Some((started, release)) = state.upload_gate.take() {
-                let _ = started.send(());
-                let _ = release.recv_timeout(std::time::Duration::from_secs(8));
-            }
             assert_eq!(pairs["overwrite"], "false");
             let mut link = url.join("/upload").unwrap();
             link.query_pairs_mut().append_pair("path", path);
-            json!({"href":link.as_str(), "operation_id":"transfer"})
+            let reply = json!({"href":link.as_str(), "operation_id":"transfer"});
+            if let Some((started, release)) = state.upload_gate.take() {
+                delayed_json(stream, started, release, reply);
+                return;
+            }
+            reply
         }
         "/v1/disk/resources/move" => {
             assert_eq!(method, "POST");
@@ -346,20 +370,13 @@ fn respond(
                 })
                 .collect::<Vec<_>>();
             let page = json!({"_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(2).collect::<Vec<_>>()}});
-            if let Some((started, release)) = state.listing_gate.take() {
-                // Delay this snapshot's delivery while other requests (including
-                // uploads) can still change the server's view of the directory.
-                let mut stream = stream.try_clone().unwrap();
-                thread::spawn(move || {
-                    let _ = started.send(());
-                    let _ = release.recv_timeout(std::time::Duration::from_secs(8));
-                    send(
-                        &mut stream,
-                        "200 OK",
-                        "Content-Type: application/json\r\n",
-                        &serde_json::to_vec(&page).unwrap(),
-                    );
-                });
+            if state
+                .listing_gate
+                .as_ref()
+                .is_some_and(|(target, _, _)| *target == path)
+                && let Some((_, started, release)) = state.listing_gate.take()
+            {
+                delayed_json(stream, started, release, page);
                 return;
             }
             page
