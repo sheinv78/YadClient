@@ -31,13 +31,15 @@ When the provider supplies a reliable file version identifier, YadClient caches 
 
 ### Tray memory usage
 
-| Metric | YadClient 0.3.5 | Yandex Disk 4.30.3.5933 |
-|---|---:|---:|
-| Private working set | 10.1 MiB | 16.0 MiB |
-| Private committed memory (Private Bytes) | 12.4 MiB | 83.0 MiB |
-| Total working set including shared Windows pages | 86.6 MiB | 73.7–73.8 MiB |
+**10.0 MiB of private RAM** for the YadClient 0.4.7 process (`yadclient-gui.exe`) with both Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) mounted. The window was hidden in the tray. Each figure is the median of 13 samples taken one second apart on one Windows 11 PC.
 
-YadClient figures are medians of 13 samples taken one second apart while the app was in the tray with the drive mounted and an empty upload queue. Yandex Disk was measured earlier on the same Windows 11 PC, including its `crashpad_handler` process. Other applications can share the same resident Windows pages. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
+| Windows metric | Value | What it counts |
+|---|---:|---|
+| Private working set | 10.0 MiB | Physical memory pages exclusive to the process |
+| Private Bytes | 13.4 MiB | Memory Windows has committed to the process for private use. Some pages may be outside RAM |
+| Total working set | 82.0 MiB | All resident pages in the process, including shareable pages such as library code |
+
+One physical page can appear in the working sets of several processes. The three counters overlap. These measurements cover the client process only and exclude the WinFsp driver and File Explorer. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
 
 ## File transfers
 
