@@ -13,10 +13,17 @@
 
     <Page Name="Install">
       <Label X="28" Y="107" Width="-28" Height="37" FontId="2">[SetupHeading]</Label>
-      <Label X="28" Y="151" Width="-28" Height="48" FontId="3">[SetupSummary]</Label>
+      <Label X="28" Y="151" Width="-28" Height="48" FontId="3">
+        <Text>[SetupSummary]</Text>
+        <Text Condition="InstalledClientVersion &gt; v0">[UpgradeSummary]</Text>
+      </Label>
       <Hypertext Name="EulaHyperlink" X="28" Y="211" Width="-28" Height="25" FontId="3" TabStop="yes" HideWhenDisabled="yes">#(loc.InstallLicenseLinkText)</Hypertext>
       <Checkbox Name="EulaAcceptCheckbox" X="28" Y="243" Width="-28" Height="26" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.InstallAcceptCheckbox)</Checkbox>
-      <Button Name="InstallButton" X="-133" Y="-20" Width="142" Height="33" FontId="0" TabStop="yes">#(loc.InstallInstallButton)</Button>
+      <Checkbox Name="InstallWinFsp2" X="28" Y="281" Width="-28" Height="38" FontId="0" TabStop="yes" VisibleCondition="CompatibleDiskO AND InstalledWinFspVersion &lt; v2.2.26323">[DriverChoice]</Checkbox>
+      <Button Name="InstallButton" X="-133" Y="-20" Width="142" Height="33" FontId="0" TabStop="yes">
+        <Text>#(loc.InstallInstallButton)</Text>
+        <Text Condition="InstalledClientVersion &gt; v0">[UpgradeCaption]</Text>
+      </Button>
       <Button Name="InstallCancelButton" X="-24" Y="-20" Width="100" Height="33" FontId="0" TabStop="yes"><Text>#(loc.InstallCancelButton)</Text><CloseWindowAction /></Button>
     </Page>
     <Page Name="Loading">
@@ -32,11 +39,13 @@
       <Label X="28" Y="107" Width="-28" Height="38" FontId="2">#(loc.ModifyHeader)</Label>
       <Button Name="RepairButton" X="28" Y="174" Width="151" Height="33" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.ModifyRepairButton)</Button>
       <Button Name="UninstallButton" X="188" Y="174" Width="126" Height="33" FontId="0" TabStop="yes">#(loc.ModifyUninstallButton)</Button>
+      <Checkbox Name="InstallWinFsp2" X="28" Y="222" Width="-28" Height="38" FontId="0" TabStop="yes" VisibleCondition="CompatibleDiskO AND InstalledWinFspVersion &lt; v2.2.26323">[DriverChoice]</Checkbox>
       <Button Name="ModifyCancelButton" X="-24" Y="-20" Width="100" Height="33" FontId="0" TabStop="yes"><Text>#(loc.ModifyCancelButton)</Text><CloseWindowAction /></Button>
     </Page>
     <Page Name="Success">
       <Label X="28" Y="107" Width="-28" Height="64" FontId="2">
         <Text>#(loc.SuccessHeader)</Text>
+        <Text Condition='WixBundleForcedRestartPackage = "WinFspPreflight" OR WixBundleForcedRestartPackage = "DriverRestart"'>[DriverResumeHeading]</Text>
         <Text Condition="WixBundleAction = 2">#(loc.SuccessLayoutHeader)</Text>
         <Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.SuccessUninstallHeader)</Text>
         <Text Condition="WixBundleAction = 5">#(loc.SuccessCacheHeader)</Text>
@@ -44,14 +53,15 @@
         <Text Condition="WixBundleAction = 7">#(loc.SuccessModifyHeader)</Text>
         <Text Condition="WixBundleAction = 8">#(loc.SuccessRepairHeader)</Text>
       </Label>
-      <Label X="28" Y="184" Width="-28" Height="55" FontId="3" VisibleCondition="WixStdBARestartRequired"><Text>#(loc.SuccessRestartText)</Text><Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.SuccessUninstallRestartText)</Text></Label>
-      <Button Name="LaunchButton" X="-133" Y="-20" Width="175" Height="33" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.SuccessLaunchButton)</Button>
+      <Label X="28" Y="184" Width="-28" Height="82" FontId="3" VisibleCondition="WixStdBARestartRequired"><Text>#(loc.SuccessRestartText)</Text><Text Condition='WixBundleForcedRestartPackage = "DriverRestart"'>[StageRestartText]</Text><Text Condition='WixBundleForcedRestartPackage = "WinFspPreflight"'>[DriverResumeText]</Text><Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.SuccessUninstallRestartText)</Text></Label>
+      <Button Name="LaunchButton" X="-133" Y="-20" Width="175" Height="33" FontId="0" TabStop="yes" HideWhenDisabled="yes" VisibleCondition='NOT (WixBundleForcedRestartPackage = "WinFspPreflight" OR WixBundleForcedRestartPackage = "DriverRestart")'>#(loc.SuccessLaunchButton)</Button>
       <Button Name="SuccessRestartButton" X="-133" Y="-20" Width="175" Height="33" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.SuccessRestartButton)</Button>
       <Button Name="SuccessCloseButton" X="-24" Y="-20" Width="100" Height="33" FontId="0" TabStop="yes"><Text>#(loc.SuccessCloseButton)</Text><CloseWindowAction /></Button>
     </Page>
     <Page Name="Failure">
       <Label X="28" Y="107" Width="-28" Height="55" FontId="2">
         <Text>#(loc.FailureHeader)</Text>
+        <Text Condition="DriverStageResumed">[StageFailureHeading]</Text>
         <Text Condition="WixBundleAction = 2">#(loc.FailureLayoutHeader)</Text>
         <Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.FailureUninstallHeader)</Text>
         <Text Condition="WixBundleAction = 5">#(loc.FailureCacheHeader)</Text>
@@ -60,8 +70,9 @@
         <Text Condition="WixBundleAction = 8">#(loc.FailureRepairHeader)</Text>
       </Label>
       <Hypertext Name="FailureMessageText" X="28" Y="166" Width="-28" Height="66" FontId="3" TabStop="yes" HideWhenDisabled="yes" />
-      <Hypertext Name="FailureLogFileLink" X="28" Y="239" Width="-28" Height="25" FontId="3" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
-      <Label X="28" Y="270" Width="-28" Height="39" FontId="3" VisibleCondition="WixStdBARestartRequired">#(loc.FailureRestartText)</Label>
+      <Label X="28" Y="215" Width="-28" Height="57" FontId="3" VisibleCondition="DriverStageResumed">[StageFailureText]</Label>
+      <Hypertext Name="FailureLogFileLink" X="28" Y="275" Width="-28" Height="25" FontId="3" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
+      <Label X="28" Y="301" Width="-28" Height="33" FontId="3" VisibleCondition="WixStdBARestartRequired">#(loc.FailureRestartText)</Label>
       <Button Name="FailureRestartButton" X="-133" Y="-20" Width="154" Height="33" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureRestartButton)</Button>
       <Button Name="FailureCloseButton" X="-24" Y="-20" Width="100" Height="33" FontId="0" TabStop="yes"><Text>#(loc.FailureCloseButton)</Text><CloseWindowAction /></Button>
     </Page>

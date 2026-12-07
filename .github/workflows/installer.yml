@@ -28,6 +28,13 @@ jobs:
           persist-credentials: false
       - name: Build the offline installers
         run: ./installer/build.ps1
+      - name: Verify WinFsp selection during upgrades
+        run: ./installer/verify-driver-selection.ps1
+      - name: Verify the one-shot WinFsp boot task on the clean runner
+        shell: pwsh
+        env:
+          YADCLIENT_TEST_RUNNER: ${{ runner.environment }}
+        run: ./installer/verify-driver-boot.ps1
       - name: Check installation, upgrade, repair and removal
         shell: pwsh
         run: |
@@ -77,6 +84,8 @@ jobs:
           name: installer-logs
           path: |
             target/installer/smoke/*/*.log
+            target/installer/driver-selection/*.log
+            target/installer/driver-boot-smoke/
             target/installer/bundle-smoke*.log
           if-no-files-found: ignore
       - name: Save the final installer screens

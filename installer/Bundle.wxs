@@ -6,9 +6,25 @@
     <?if $(BundleCulture) = ru-RU ?>
     <Variable Name="SetupHeading" Value="Облачные диски в Проводнике" />
     <Variable Name="SetupSummary" Value="Подключайте Яндекс Диск и Облако Mail.ru в одном окне. Для Облака Mail.ru по умолчанию выбрана буква O:." />
+    <Variable Name="UpgradeSummary" Value="Нажмите «Обновить», чтобы закрыть работающий YadClient. После обновления мастер снова запустит клиент, если он был открыт." />
+    <Variable Name="UpgradeCaption" Value="Обновить" />
+    <Variable Name="DriverChoice" Value="Установить WinFsp 2.2 при следующей загрузке Windows" />
+    <Variable Name="StageRestartText" Value="YadClient установлен. Windows запустит установку WinFsp 2.2 при следующей загрузке. YadClient дождётся её завершения перед автоподключением дисков." />
+    <Variable Name="StageFailureHeading" Value="YadClient установлен. Установка WinFsp не завершена" />
+    <Variable Name="StageFailureText" Value="Можно открыть YadClient с драйвером Диск-О. В журнале установки указан результат отдельной установки WinFsp 2.2." />
+    <Variable Name="DriverResumeHeading" Value="Для установки WinFsp нужна перезагрузка" />
+    <Variable Name="DriverResumeText" Value="При следующем входе в Windows мастер продолжит установку. До её завершения оставьте облачные диски отключёнными." />
     <?else?>
     <Variable Name="SetupHeading" Value="Cloud drives in File Explorer" />
     <Variable Name="SetupSummary" Value="Connect Yandex Disk and Mail.ru Cloud in one window. Mail.ru Cloud uses drive O: by default." />
+    <Variable Name="UpgradeSummary" Value="Select Update to close YadClient if it is running. Setup will reopen it after the update." />
+    <Variable Name="UpgradeCaption" Value="Update" />
+    <Variable Name="DriverChoice" Value="Install WinFsp 2.2 at the next Windows startup" />
+    <Variable Name="StageRestartText" Value="YadClient is installed. Windows will start WinFsp setup at the next boot. YadClient will wait for it to finish before automatically reconnecting drives." />
+    <Variable Name="StageFailureHeading" Value="YadClient is installed. WinFsp setup did not finish" />
+    <Variable Name="StageFailureText" Value="You can open YadClient using the Disk-O driver. The setup log contains the result of the separate WinFsp 2.2 installation." />
+    <Variable Name="DriverResumeHeading" Value="Restart Windows to install WinFsp" />
+    <Variable Name="DriverResumeText" Value="Setup will resume the next time you sign in. Keep cloud drives disconnected until setup is complete." />
     <?endif?>
     <BootstrapperApplication>
       <?if $(BundleCulture) = ru-RU ?>
@@ -23,13 +39,56 @@
           SuppressOptionsUI="yes" ShowVersion="yes" />
       <?endif?>
     </BootstrapperApplication>
+    <Variable Name="InstallWinFsp2" Type="numeric" Value="0" Persisted="yes" bal:Overridable="yes" />
+    <Variable Name="DiskODriverPath" Type="formatted" Value="[System64Folder]disko\winfsp_x64.sys" />
+    <Variable Name="DiskONativePath" Type="formatted" Value="\??\[DiskODriverPath]" />
+    <util:ProductSearch Id="InstalledClient" UpgradeCode="{B46BBDA0-C4D4-4261-8DE2-AEA03166750E}"
+                        Variable="InstalledClientVersion" Result="version" />
     <!-- Код продукта соответствует подписанному MSI, проверенному в winfsp.ps1. -->
     <util:ProductSearch Id="InstalledWinFsp" ProductCode="{6C5B526B-1884-4388-B46B-5349A211BDD4}"
                         Variable="InstalledWinFspVersion" Result="version" />
+    <!-- Без SxS клиент загружает проверенную DLL из своего MSI. Этот драйвер Диск-О
+         работает с ней; записи службы без подходящего файла недостаточно. -->
+    <util:RegistrySearch Id="WinFspImage" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WinFsp"
+                         Value="ImagePath" Variable="WinFspImage" Result="value" Bitness="always64" />
+    <util:RegistrySearch Id="WinFspStart" After="WinFspImage" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WinFsp"
+                         Value="Start" Variable="WinFspStart" Result="value" Bitness="always64" />
+    <util:RegistrySearch Id="WinFspSxs" After="WinFspStart" Root="HKLM" Key="SOFTWARE\WinFsp"
+                         Value="SxsDir" Variable="WinFspSxs" Result="exists" Bitness="always32" />
+    <util:FileSearch Id="DiskODriver" After="WinFspSxs" Path="[DiskODriverPath]"
+                     Variable="DiskODriverVersion" Result="version" />
+    <SetVariable Id="ResetDiskO" After="DiskODriver" Variable="CompatibleDiskO" Type="numeric" Value="0" />
+    <SetVariable Id="UseDiskO" After="ResetDiskO" Variable="CompatibleDiskO" Type="numeric" Value="1"
+                 Condition="NOT WinFspSxs AND (WinFspStart = 2 OR WinFspStart = 3) AND
+                            (WinFspImage ~= DiskONativePath OR WinFspImage ~= DiskODriverPath) AND DiskODriverVersion = v1.6.20027.0" />
+    <!-- Burn clears WixBundleForcedRestartPackage at Apply. Save it during Detect
+         so the check can distinguish a second conflict after a restart. -->
+    <SetVariable Id="RememberRestart" Variable="DriverResumePackage" Type="string" Value="[WixBundleForcedRestartPackage]" />
+    <SetVariable Id="ResumeStage" After="RememberRestart" Variable="DriverStageResumed" Type="numeric" Value="1"
+                 Condition='DriverResumePackage = "DriverRestart"' />
+    <?define NeedWinFsp = "NOT (InstalledWinFspVersion >= v2.2.26323) AND NOT CompatibleDiskO" ?>
+    <?define StageWinFsp = "(CompatibleDiskO AND InstallWinFsp2 = 1 AND NOT (InstalledWinFspVersion >= v2.2.26323)) OR DriverStageResumed" ?>
     <Chain>
+      <ExePackage Id="WinFspPreflight" SourceFile="$(PreflightExe)" Compressed="yes"
+                  PerMachine="no" Permanent="yes" Cache="remove" DetectCondition="0"
+                  InstallArguments='$(BundleCulture) [WixBundleUILevel] "[DriverResumePackage]" "[WixBundleLog_WinFspPreflight]"'
+                  InstallCondition="$(NeedWinFsp)">
+        <ExitCode Value="1641" Behavior="forceReboot" />
+      </ExePackage>
       <MsiPackage Id="WinFsp" SourceFile="$(WinFspMsi)" Compressed="yes" Permanent="yes" Visible="yes"
-                  InstallCondition="NOT InstalledWinFspVersion OR InstalledWinFspVersion &lt; v2.2.26323" />
+                  InstallCondition="$(NeedWinFsp)" />
       <MsiPackage Id="Client" SourceFile="$(ClientMsi)" Compressed="yes" ForcePerMachine="no" />
+      <!-- A failed optional migration must leave the working client installed. -->
+      <RollbackBoundary Id="OptionalDriver" />
+      <MsiPackage Id="DriverStage" SourceFile="$(DriverStageMsi)" Compressed="yes"
+                  InstallCondition="$(StageWinFsp)" />
+      <ExePackage Id="DriverRestart" SourceFile="$(PreflightExe)" Compressed="yes" Name="driver-resume.exe"
+                  CacheId="YadClient.DriverResume.$(ProductVersion).$(BundleCulture)"
+                  PerMachine="no" Permanent="yes" Cache="remove" DetectCondition="0"
+                  InstallArguments='--staged "[DriverResumePackage]" "[WixBundleLog_DriverRestart]"'
+                  InstallCondition="$(StageWinFsp)">
+        <ExitCode Value="1641" Behavior="forceReboot" />
+      </ExePackage>
     </Chain>
   </Bundle>
 </Wix>

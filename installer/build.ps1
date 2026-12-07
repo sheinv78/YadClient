@@ -15,7 +15,7 @@ try {
     $version = $package.version
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unsupported MSI version: $version" }
 
-    # Включаем библиотеку времени выполнения MSVC в оба файла поставки.
+    # Включаем библиотеку времени выполнения MSVC в исполняемые файлы поставки.
     $env:CARGO_ENCODED_RUSTFLAGS = '-Ctarget-feature=+crt-static'
     cargo build --locked --release --lib --bins --target $triple --target-dir $output
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows executables.' }
@@ -35,6 +35,17 @@ try {
     & "$PSScriptRoot/package.ps1" -Version $version -Culture ru-RU -Binaries $binaries -OutputFile $msi
     $english = Join-Path $output "YadClient-$version-x64-en-US.msi"
     & "$PSScriptRoot/package.ps1" -Version $version -Culture en-US -Binaries $binaries -OutputFile $english
+    $stageDirectory = Join-Path $output 'driver-stage'
+    $null = New-Item -ItemType Directory -Force -Path $stageDirectory
+    $driverStage = Join-Path $stageDirectory "YadClient-DriverStage-$version-x64.msi"
+    $stageResponse = Join-Path $stageDirectory 'build.rsp'
+    @(
+        "-d ProductVersion=$version"
+        "-d `"DriverBootExe=$binaries/driver-boot.exe`""
+        "-d `"WinFspMsi=$($winfsp.Msi)`""
+    ) | Set-Content -LiteralPath $stageResponse -Encoding utf8
+    dotnet wix build -arch x64 "@$stageResponse" -intermediateFolder "$stageDirectory/wix" -pdbtype none -o $driverStage installer/DriverStage.wxs
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the WinFsp startup task package.' }
     foreach ($packagePath in $english, $msi) {
         $setup = [IO.Path]::ChangeExtension($packagePath, '.exe')
         $culture = if ($packagePath -eq $msi) { "ru-RU" } else { "en-US" }
@@ -46,6 +57,8 @@ try {
             "-d ProductVersion=$version"
             "-d `"ClientMsi=$packagePath`""
             "-d `"WinFspMsi=$($winfsp.Msi)`""
+            "-d `"DriverStageMsi=$driverStage`""
+            "-d `"PreflightExe=$(Join-Path $binaries 'installer-preflight.exe')`""
         ) | Set-Content -LiteralPath $response -Encoding utf8
         dotnet wix build -arch x64 "@$response" -intermediateFolder "$output/bundle/$([IO.Path]::GetFileNameWithoutExtension($setup))" -pdbtype none -o $setup installer/Bundle.wxs
         if ($LASTEXITCODE -ne 0) { throw 'Could not build the offline setup.' }

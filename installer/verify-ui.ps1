@@ -130,11 +130,12 @@ function Test-LaunchButton([IntPtr]$Button, [IntPtr]$Close, [string]$Caption) {
 }
 
 try {
-    $license = Find-Control CheckBox '.+'
+    $license = Find-Control CheckBox '(license|лиценз)'
     if ([YadClientTest.SetupWindow]::SendMessage($license, 0xF0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 1) {
         Press-Control $license
     }
-    Press-Control (Find-Control Button '^(Install|Установить)$')
+    $install = if ($bundle -and $ReplacingProcessId) { '^(Update|Обновить)$' } else { '^(Install|Установить)$' }
+    Press-Control (Find-Control Button $install)
     $english = $Package -like '*-en-US.*'
     if ($bundle) {
         $caption = if ($english) { 'Launch' } else { 'Запустить YadClient' }
