@@ -1,4 +1,4 @@
-use super::{ABOUT, EXIT, OPEN, SHOW, TOGGLE, TRAY_CALLBACK};
+use super::{ABOUT, CloudPane, EXIT, Provider, SHOW, TRAY_CALLBACK};
 use crate::{
     Result,
     i18n::{Language, Text},
@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
 use windows_sys::core::w;
 
 const APP_ICON: *const u16 = 102usize as *const u16;
+pub(super) const FIRST_OPEN: i32 = 2000;
+pub(super) const FIRST_TOGGLE: i32 = FIRST_OPEN + Provider::ALL.len() as i32;
 
 pub struct Tray {
     data: NOTIFYICONDATAW,
@@ -70,36 +72,54 @@ impl Tray {
         }
     }
 
-    pub fn menu(
-        &self,
-        language: Language,
-        status: &str,
-        action: &str,
-        enabled: bool,
-        open: bool,
-    ) -> Result<i32> {
+    pub(super) fn menu(&self, language: Language, clouds: &[CloudPane]) -> Result<i32> {
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let toggle_flags = if enabled { MF_STRING } else { MF_GRAYED };
-        let open_flags = if open { MF_STRING } else { MF_GRAYED };
-        let summary = status.lines().next().unwrap_or(status).replace('&', "&&");
-        let items = [
-            (MF_GRAYED, 0, summary.as_str()),
-            (MF_SEPARATOR, 0, ""),
-            (MF_STRING, SHOW, language.text(Text::OpenApp)),
-            (open_flags, OPEN, language.text(Text::OpenDrive)),
-            (toggle_flags, TOGGLE, action),
-            (MF_SEPARATOR, 0, ""),
-            (MF_STRING, ABOUT, language.text(Text::About)),
-            (MF_STRING, EXIT, language.text(Text::Exit)),
-        ];
+        let add = |flags, id: i32, label: &str| unsafe {
+            AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
+        };
+        add(MF_STRING, SHOW, language.text(Text::OpenApp));
+        for (index, pane) in clouds.iter().enumerate() {
+            let letter = if pane.bound {
+                pane.settings.letter
+            } else {
+                pane.letter
+            };
+            let drive = format!(
+                "{} ({}:)",
+                language.text(pane.provider.module().name),
+                letter
+            );
+            let status = pane.status_text();
+            let summary = format!("{drive} — {}", status.lines().next().unwrap_or_default());
+            add(MF_SEPARATOR, 0, "");
+            add(MF_GRAYED, 0, &summary.replace('&', "&&"));
+            add(
+                if pane.can_open() {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+                FIRST_OPEN + index as i32,
+                &format!("{} {drive}", language.text(Text::Open)),
+            );
+            add(
+                if pane.can_toggle() {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+                FIRST_TOGGLE + index as i32,
+                &format!("{} ({letter}:)", pane.action_label()),
+            );
+        }
+        add(MF_SEPARATOR, 0, "");
+        add(MF_STRING, ABOUT, language.text(Text::About));
+        add(MF_STRING, EXIT, language.text(Text::Exit));
         let mut position = POINT { x: 0, y: 0 };
         unsafe {
-            for (flags, id, label) in items {
-                AppendMenuW(menu, flags, id as usize, wide(label).as_ptr());
-            }
             SetMenuDefaultItem(menu, SHOW as u32, 0);
             GetCursorPos(&mut position);
             SetForegroundWindow(self.data.hWnd);

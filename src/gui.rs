@@ -52,6 +52,7 @@ const RESET_TRAY: i32 = 1023;
 const ABOUT: i32 = 1025;
 const CLOUD: i32 = 1026;
 const PASSWORD_HINT: i32 = 1029;
+const FOOTER_LINE: i32 = 1030;
 const SELECT_PROVIDER: u32 = WM_APP + 4;
 const EMAIL_LABEL: i32 = 1027;
 const EMAIL: i32 = 1028;
@@ -286,6 +287,14 @@ impl CloudPane {
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
     }
 
+    fn can_open(&self) -> bool {
+        self.bound && !self.stopping() && !self.quitting
+    }
+
+    fn can_toggle(&self) -> bool {
+        self.signed && !self.stopping() && !self.quitting
+    }
+
     fn action_label(&self) -> &'static str {
         self.language.text(if self.cancel.is_some() {
             Text::Pause
@@ -298,7 +307,6 @@ impl CloudPane {
 
     fn apply_language(&mut self) {
         let language = self.language;
-        language.apply_to_ui_thread();
         let title = format!(
             "{} ({})",
             language.text(self.provider.module().title),
@@ -306,22 +314,10 @@ impl CloudPane {
         );
         unsafe {
             SetWindowTextW(self.window, wide(title).as_ptr());
-            SendDlgItemMessageW(self.window, LANGUAGE, CB_RESETCONTENT, 0, 0);
-            for name in [language.text(Text::SystemLanguage), "Русский", "English"] {
-                SendDlgItemMessageW(
-                    self.window,
-                    LANGUAGE,
-                    CB_ADDSTRING,
-                    0,
-                    wide(name).as_ptr() as isize,
-                );
-            }
         }
         for (id, message) in [
-            (LANGUAGE_LABEL, Text::LanguageLabel),
             (PASSWORD_HINT, Text::MailPasswordHint),
             (LETTER_LABEL, Text::DriveLetter),
-            (AUTOSTART, Text::AtLogon),
             (
                 REGISTER,
                 if self.provider.module().password.is_some() {
@@ -332,9 +328,7 @@ impl CloudPane {
             ),
             (EMAIL_LABEL, Text::MailEmail),
             (STATUS_LABEL, Text::Status),
-            (ABOUT, Text::About),
             (OPEN, Text::OpenDrive),
-            (EXIT, Text::Exit),
         ] {
             label(self.window, id, language.text(message));
         }
@@ -350,9 +344,9 @@ impl CloudPane {
         let project_login = self.project_login();
         let password_login = self.provider.module().password.is_some();
         let password_form = password_login && !self.signed;
-        position(window, EMAIL_LABEL, 12, 54, 205, 11);
-        position(window, EMAIL, 12, 67, 214, 15);
-        let account_y = if password_form { 88 } else { 54 };
+        position(window, EMAIL_LABEL, 12, 79, 205, 11);
+        position(window, EMAIL, 12, 92, 214, 15);
+        let account_y = if password_form { 113 } else { 79 };
         position(window, LABEL, 12, account_y + 2, 205, 11);
         position(window, INPUT, 12, account_y + 15, 214, 15);
         position(
@@ -364,7 +358,7 @@ impl CloudPane {
             16,
         );
         visible(window, PASSWORD_HINT, password_form);
-        let (options_y, switch_x, switch_y) = if self.signed {
+        let (status_y, switch_x, switch_y) = if self.signed {
             (account_y + 22, 220, account_y)
         } else if project_login {
             (account_y + 24, 155, account_y + 1)
@@ -386,18 +380,19 @@ impl CloudPane {
             if self.signed { 94 } else { 100 },
             16,
         );
-        position(window, AUTOSTART, 12, options_y, 170, 16);
-        position(window, STATUS_LABEL, 12, options_y + 24, 302, 10);
-        position(window, STATUS, 12, options_y + 36, 302, 21);
-        position(window, TOGGLE, 12, options_y + 59, 80, 17);
-        position(window, OPEN, 96, options_y + 59, 80, 17);
-        position(window, ABOUT, 180, options_y + 59, 72, 17);
-        position(window, EXIT, 256, options_y + 59, 58, 17);
+        position(window, STATUS_LABEL, 12, status_y + 3, 302, 10);
+        position(window, STATUS, 12, status_y + 15, 302, 21);
+        position(window, TOGGLE, 12, status_y + 38, 80, 17);
+        position(window, OPEN, 96, status_y + 38, 80, 17);
+        let footer_y = status_y + if self.signed { 64 } else { 39 };
+        position(window, FOOTER_LINE, 12, footer_y, 302, 1);
+        position(window, ABOUT, 180, footer_y + 8, 72, 17);
+        position(window, EXIT, 256, footer_y + 8, 58, 17);
         let mut size = RECT {
             left: 0,
             top: 0,
             right: 326,
-            bottom: options_y + 83,
+            bottom: footer_y + 32,
         };
         unsafe {
             let mut outer: RECT = mem::zeroed();
@@ -484,7 +479,6 @@ impl CloudPane {
         for id in [LETTER, EMAIL, INPUT, LOGIN, REGISTER, SWITCH] {
             enable(window, id, idle);
         }
-        enable(window, LANGUAGE, !self.connecting);
         if let Some(cancelled) = &self.browser_cancel {
             enable(
                 window,
@@ -493,12 +487,8 @@ impl CloudPane {
             );
         }
         label(window, TOGGLE, self.action_label());
-        enable(
-            window,
-            TOGGLE,
-            self.signed && !self.stopping() && !self.quitting,
-        );
-        enable(window, OPEN, self.bound);
+        enable(window, TOGGLE, self.can_toggle());
+        enable(window, OPEN, self.can_open());
     }
 
     fn status_text(&self) -> String {
@@ -671,14 +661,14 @@ impl CloudPane {
                     self.set_status(Text::FinishingSignIn);
                 }
             }
-            OPEN if self.bound => {
+            OPEN if self.can_open() => {
                 shell_open(
                     self.window,
                     w!("explore"),
                     drive::Drive::path(self.settings.letter).as_os_str(),
                 )?;
             }
-            TOGGLE if self.signed && !self.stopping() && !self.quitting => {
+            TOGGLE if self.can_toggle() => {
                 if self.cancel.is_some() {
                     self.pause()?;
                 } else {

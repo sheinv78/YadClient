@@ -8,7 +8,7 @@ YadClient mounts Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) as drives in Window
 
 ## Installation
 
-Download and run **YadClient 0.4.5 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.5/YadClient-0.4.5-x64-en-US.exe) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
+Download and run **YadClient 0.4.7 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.7/YadClient-0.4.7-x64-en-US.exe) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
 
 ## Connect a drive
 
@@ -21,7 +21,7 @@ Launch YadClient from the final installer screen and open the tab for your provi
 
 After signing in, select **Connect**. Choose a different drive letter if the default is in use. The drive appears under **This PC**. You can also select **Open drive**. To connect the other provider, repeat these steps on its tab. Credentials are stored in Windows Credential Manager.
 
-Each tab shows its drive letter and connection status. **Pause** disconnects the selected drive. Closing the window minimizes it to the system tray. Hover over the icon to see the status of both drives. To reconnect at the next Windows sign-in, enable **Start when I sign in to Windows** and leave the drives you want connected. The window and tray support Russian and English. The title bar and **About** show the version.
+Each tab shows its drive letter and connection status. **Pause** disconnects the selected drive. Closing the window minimizes it to the system tray. Right-click the tray icon to see the status of both drives. You can open, pause or connect either drive from this menu regardless of which tab is selected. Language and startup settings apply to the whole app. To reconnect at the next Windows sign-in, enable **Start when I sign in to Windows** and leave the drives you want connected. The window and tray support Russian and English. The title bar and **About** show the version.
 
 ## Why YadClient?
 

@@ -45,6 +45,7 @@ impl Desktop {
                     .map(|p| p.provider)
             })
             .unwrap_or(Provider::Yandex);
+        desktop.apply_app_language();
         desktop.select(initial);
         Ok(desktop)
     }
@@ -64,15 +65,34 @@ impl Desktop {
         }
         self.selected = index;
         self.clouds[index].show_form();
-        self.header();
         self.update_tray();
         unsafe {
             SendDlgItemMessageW(self.window, CLOUD, TCM_SETCURSEL, self.selected, 0);
         }
     }
 
-    fn header(&self) {
+    fn apply_app_language(&self) {
+        let language = self.current().language;
+        language.apply_to_ui_thread();
+        for (id, message) in [
+            (LANGUAGE_LABEL, Text::LanguageLabel),
+            (AUTOSTART, Text::AtLogon),
+            (ABOUT, Text::About),
+            (EXIT, Text::Exit),
+        ] {
+            label(self.window, id, language.text(message));
+        }
         unsafe {
+            SendDlgItemMessageW(self.window, LANGUAGE, CB_RESETCONTENT, 0, 0);
+            for name in [language.text(Text::SystemLanguage), "Русский", "English"] {
+                SendDlgItemMessageW(
+                    self.window,
+                    LANGUAGE,
+                    CB_ADDSTRING,
+                    0,
+                    wide(name).as_ptr() as isize,
+                );
+            }
             let index = match self.language {
                 None => 0,
                 Some(Language::Ru) => 1,
@@ -96,7 +116,7 @@ impl Desktop {
             pane.language = preference.unwrap_or_else(Language::system);
         }
         self.clouds[self.selected].apply_language();
-        self.header();
+        self.apply_app_language();
         Ok(())
     }
 
@@ -195,22 +215,21 @@ impl Desktop {
             }
             RESET_TRAY => self.tray.added = false,
             MENU => {
-                let pane = self.current();
-                let title = format!(
-                    "{} ({}:) — {}",
-                    pane.language.text(pane.provider.module().name),
-                    pane.letter,
-                    pane.status_text()
-                );
-                let action = self.tray.menu(
-                    pane.language,
-                    &title,
-                    pane.action_label(),
-                    pane.signed && !pane.stopping() && !pane.quitting,
-                    pane.bound,
-                )?;
+                let action = self.tray.menu(self.current().language, &self.clouds)?;
                 if action != 0 {
                     post_action(self.window, action);
+                }
+            }
+            id if id >= tray::FIRST_OPEN => {
+                let (base, command) = if id >= tray::FIRST_TOGGLE {
+                    (tray::FIRST_TOGGLE, TOGGLE)
+                } else {
+                    (tray::FIRST_OPEN, OPEN)
+                };
+                if let Some(pane) = self.clouds.get_mut((id - base) as usize) {
+                    if let Err(error) = pane.action(command) {
+                        pane.set_error(Text::ActionFailed, error);
+                    }
                 }
             }
             EXIT => {

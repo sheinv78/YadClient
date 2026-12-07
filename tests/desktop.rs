@@ -116,6 +116,72 @@ fn title(window: HWND) -> String {
     String::from_utf16_lossy(&buffer[..length as usize])
 }
 
+fn check_tray_drives(window: HWND, pid: u32, drives: [&str; 2], open: &str, actions: [&str; 2]) {
+    unsafe { PostMessageW(window, WM_APP + 2, 0, WM_CONTEXTMENU as isize) };
+    let mut popup = ptr::null_mut();
+    let mut menu = ptr::null_mut();
+    wait(
+        || {
+            popup = find_window_of_class(pid, w!("#32768"));
+            if !popup.is_null() {
+                menu = unsafe { SendMessageW(popup, MN_GETHMENU, 0, 0) as HMENU };
+            }
+            !menu.is_null()
+        },
+        "tray menu",
+    );
+    let label = |position| {
+        let mut text = [0; 512];
+        let len = unsafe {
+            GetMenuStringW(
+                menu,
+                position,
+                text.as_mut_ptr(),
+                text.len() as i32,
+                MF_BYPOSITION,
+            )
+        };
+        String::from_utf16_lossy(&text[..len as usize])
+    };
+    let mut ids = std::collections::HashSet::new();
+    for (index, drive) in drives.into_iter().enumerate() {
+        let heading = 2 + 4 * index as u32;
+        let status = label(heading);
+        assert!(
+            status
+                .strip_prefix(&format!("{drive} — "))
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(label(heading + 1), format!("{open} {drive}"));
+        assert_eq!(label(heading + 2), actions[index]);
+        for position in [heading + 1, heading + 2] {
+            assert!(ids.insert(unsafe { GetMenuItemID(menu, position as i32) }));
+        }
+        assert_ne!(
+            unsafe { GetMenuState(menu, heading + 1, MF_BYPOSITION) } & MF_GRAYED,
+            0
+        );
+    }
+    unsafe { PostMessageW(window, WM_CANCELMODE, 0, 0) };
+    wait(|| unsafe { IsWindow(popup) } == 0, "tray menu closed");
+}
+
+fn check_shared_controls(window: HWND) {
+    let rect = |id| unsafe {
+        let mut area = mem::zeroed::<RECT>();
+        assert_ne!(GetWindowRect(GetDlgItem(window, id), &mut area), 0);
+        area
+    };
+    let tabs = rect(1026);
+    assert!(rect(1018).bottom <= tabs.top);
+    assert!(rect(1014).bottom <= tabs.top);
+    assert!(tabs.bottom <= rect(1017).top);
+    let separator = rect(1030);
+    assert!(rect(1009).bottom <= separator.top);
+    assert!(separator.bottom <= rect(1025).top);
+    assert!(separator.bottom <= rect(1012).top);
+}
+
 const TITLE_RU: &str = concat!("YadClient — Яндекс Диск (", env!("CARGO_PKG_VERSION"), ")");
 const TITLE_EN: &str = concat!("YadClient — Yandex Disk (", env!("CARGO_PKG_VERSION"), ")");
 
@@ -132,7 +198,7 @@ fn one_window_switches_clouds_and_keeps_each_login_and_drive_letter() -> io::Res
     fs::create_dir_all(&config)?;
     fs::write(
         config.join("desktop.json"),
-        r#"{"resume":false,"letter":"P","language":"en"}"#,
+        r#"{"resume":false,"letter":"P","language":"en","drive_label":{"account":"fixture","label":"Test drive"}}"#,
     )?;
     let mut app = launch(&profile, None)?;
     let mut window = ptr::null_mut();
@@ -149,6 +215,14 @@ fn one_window_switches_clouds_and_keeps_each_login_and_drive_letter() -> io::Res
         SendDlgItemMessageW(window, 1026, WM_KEYDOWN, key as usize, 0);
     };
     assert_eq!(field(window, 1017), "P:");
+    check_shared_controls(window);
+    check_tray_drives(
+        window,
+        app.0.id(),
+        ["Yandex Disk (P:)", "Mail.ru Cloud (O:)"],
+        "Open",
+        ["Resume (P:)", "Connect (O:)"],
+    );
     select(VK_RIGHT);
     wait(
         || title(window).starts_with("YadClient — Mail.ru Cloud"),
@@ -170,6 +244,24 @@ fn one_window_switches_clouds_and_keeps_each_login_and_drive_letter() -> io::Res
     assert_eq!(field(window, 1017), "O:");
     assert_eq!(field(window, 1006), "Create password in Mail…");
     assert!(field(window, 1029).contains("access to Cloud"));
+    select_language(window, 1);
+    wait(
+        || field(window, 1012) == "Выход",
+        "Russian application controls",
+    );
+    check_shared_controls(window);
+    check_tray_drives(
+        window,
+        app.0.id(),
+        ["Яндекс Диск (P:)", "Облако Mail.ru (O:)"],
+        "Открыть",
+        ["Возобновить (P:)", "Подключить (O:)"],
+    );
+    select_language(window, 2);
+    wait(
+        || field(window, 1012) == "Exit",
+        "English application controls",
+    );
     unsafe {
         SendDlgItemMessageW(
             window,
