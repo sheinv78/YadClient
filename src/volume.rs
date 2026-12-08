@@ -28,6 +28,30 @@ use widestring::{U16CStr, U16CString};
 use windows_sys::Win32::Foundation::*;
 
 type Node = Arc<FileNode>;
+
+struct OpenFile {
+    node: Node,
+    read_id: u64,
+}
+
+impl OpenFile {
+    fn new(node: Node) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            node,
+            read_id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl std::ops::Deref for OpenFile {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.node
+    }
+}
+
 struct FileNode {
     entry: Mutex<Entry>,
     // Serializes changes to the spool body with its upload. Metadata and reads
@@ -46,6 +70,7 @@ struct Entry {
     resource: Resource,
     id: u64,
     handles: usize,
+    content_generation: u64,
     pending: Option<Pending>,
     // Present only while this mount knows the initial upload has never been attempted.
     naming_until: Option<Instant>,
@@ -111,6 +136,7 @@ impl Entry {
             key,
             resource,
             handles: 0,
+            content_generation: 0,
             pending: None,
             naming_until: None,
             deleted: false,
@@ -183,6 +209,7 @@ impl Entry {
     fn finish_publish(&mut self, spool: &Path, saved: Published) -> Result<()> {
         self.pending.as_ref().unwrap().retire(spool)?;
         self.pending = None;
+        self.content_generation += 1;
         if let Published::Resource(saved) = saved
             && saved.path == self.resource.path
         {
@@ -281,7 +308,7 @@ pub(crate) struct Volume {
     space: Mutex<Option<(Instant, (u64, u64))>>,
     namespace: Mutex<Namespace>,
     directory_ready: Condvar,
-    open_files: Mutex<HashMap<usize, Box<Node>>>,
+    open_files: Mutex<HashMap<usize, Box<OpenFile>>>,
 }
 
 impl Volume {

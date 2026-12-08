@@ -47,9 +47,15 @@ fn href(path: &str) -> String {
     url.path().replace('&', "&amp;")
 }
 
-fn row(path: &str, data: Option<&Vec<u8>>) -> String {
+fn row(path: &str, data: Option<&Vec<u8>>, include_etag: bool) -> String {
     let properties = match data {
-        Some(data) => format!("<D:resourcetype/><D:getetag>{}</D:getetag><D:getcontentlength>{}</D:getcontentlength>",etag(data),data.len()),
+        Some(data) => {
+            let mut props = format!("<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength>", data.len());
+            if include_etag {
+                props.push_str(&format!("<D:getetag>{}</D:getetag>", etag(data)));
+            }
+            props
+        }
         None => "<D:resourcetype><D:collection/></D:resourcetype><D:quota-used-bytes>40</D:quota-used-bytes><D:quota-available-bytes>60</D:quota-available-bytes>".into(),
     };
     format!(
@@ -91,11 +97,15 @@ fn respond(
             if existing.is_none() && path != ROOT {
                 return send(socket, "404 Not Found", "", &[]);
             }
-            let mut rows = row(&path, existing.and_then(Option::as_ref));
+            let mut rows = row(
+                &path,
+                existing.and_then(Option::as_ref),
+                !state.omit_revision,
+            );
             if headers["depth"] == "1" {
                 for (child, data) in &state.files {
                     if child.rsplit_once('/').unwrap().0 == path.trim_end_matches('/') {
-                        rows.push_str(&row(child, data.as_ref()));
+                        rows.push_str(&row(child, data.as_ref(), !state.omit_revision));
                     }
                 }
             }
@@ -107,6 +117,7 @@ fn respond(
             );
         }
         "GET" => {
+            state.downloads += 1;
             let data = existing.unwrap().as_ref().unwrap();
             let (start, end) = headers["range"]
                 .strip_prefix("bytes=")
@@ -249,7 +260,7 @@ fn malformed_multistatus_cannot_hide_or_redirect_directory_entries() -> Result<(
     let base = Url::parse(ENDPOINT)?;
     let xml = format!(
         "<multistatus xmlns='DAV:' xmlns:D='DAV:'>{}</multistatus>",
-        row("disk:/test", Some(&vec![1]))
+        row("disk:/test", Some(&vec![1]), true)
     );
     assert!(properties::parse(&xml.replace("/test", "https://example.org/test"), &base).is_err());
     assert!(properties::parse(&xml.replace("/test", "/a%2Fb"), &base).is_err());
@@ -290,6 +301,44 @@ fn with_drive(
         drop(quit);
         worker.join().unwrap()?;
         result
+    })
+}
+
+#[test]
+#[ignore = "mounts a temporary WinFsp drive using a local WebDAV server"]
+fn small_reads_of_unversioned_photos_are_batched_per_open() -> Result<()> {
+    let server = Server::with_responder(respond);
+    let storage = TestRoot::new();
+    let photo = "disk:/photo.jpg";
+    let expected: Vec<u8> = (0..4_308_340).map(|i| (i % 251) as u8).collect();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.omit_revision = true;
+        state.files.insert(photo.into(), Some(expected.clone()));
+    }
+    let volume = crate::volume::Volume::new(disk(&server)?, "fixture", EMAIL, &storage.0)?;
+    with_drive(volume, crate::drive::preferred(), |root| {
+        let path = root.join("photo.jpg");
+        let mut file = fs::File::open(&path)?;
+        let mut buf = [0; 4096];
+        for chunk in expected.chunks(buf.len()) {
+            file.read_exact(&mut buf[..chunk.len()])?;
+            assert_eq!(chunk, &buf[..chunk.len()]);
+        }
+        assert_eq!(server.state.lock().unwrap().downloads, 3);
+        drop(file);
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(photo)
+            .unwrap()
+            .as_mut()
+            .unwrap()[0] ^= 0xff;
+        fs::File::open(path)?.read_exact(&mut buf)?;
+        assert_eq!(buf[0], expected[0] ^ 0xff);
+        Ok(())
     })
 }
 

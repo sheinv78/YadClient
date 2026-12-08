@@ -8,7 +8,7 @@ YadClient mounts Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) as drives in Window
 
 ## Installation
 
-Download and run **YadClient 0.4.13 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.13/YadClient-0.4.13-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
+Download and run **YadClient 0.4.14 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.14/YadClient-0.4.14-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
 
 ## Connect a drive
 
@@ -27,7 +27,7 @@ Each tab shows its drive letter and connection status. **Pause** disconnects the
 
 The aim is an always-available cloud drive with a small memory and disk footprint. After mounting the drive, YadClient loads the root listing in the background. It retains recently opened folder listings in a local cache of up to 2 MiB. On reconnect, cached listings are available immediately and are refreshed when you browse them.
 
-When the provider supplies a reliable file version identifier, YadClient caches recently read blocks on the local disk. A short read at the beginning of a file fetches up to 64 KiB. A read of at least 64 KiB from the start can fetch the first 512 KiB in one request. For sequential reads, YadClient combines adjacent blocks into requests of up to 4 MiB. The cache uses up to 64 MiB per mounted drive and is cleared when the drive disconnects. For files without a reliable version identifier, the client requests the required range directly.
+When the provider supplies a reliable file version identifier, YadClient caches recently read blocks on the local disk. A short read at the beginning of a file fetches up to 64 KiB. A read of at least 64 KiB from the start can fetch the first 512 KiB in one request. For sequential reads, YadClient combines adjacent blocks into requests of up to 4 MiB. The cache uses up to 64 MiB per mounted drive and is cleared when the drive disconnects. For files without a reliable version identifier, YadClient also groups small reads. It reuses these blocks only within the same open file handle. Reopening the file fetches fresh data from the cloud.
 
 ### Tray memory usage
 

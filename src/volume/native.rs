@@ -91,13 +91,13 @@ extern "C" fn yad_open(
     name: *const u16,
     create: u8,
     flags: u32,
-    out: &mut *mut Node,
+    out: &mut *mut OpenFile,
     info: &mut FileInfo,
 ) -> i32 {
     operation(|| {
         let (node, opened) = v.open(unsafe { U16CStr::from_ptr_str(name) }, create != 0, flags)?;
         *info = opened;
-        let mut handle = Box::new(node);
+        let mut handle = Box::new(OpenFile::new(node));
         let id = ptr::from_mut(&mut *handle);
         v.open_files.lock().unwrap().insert(id as usize, handle);
         *out = id;
@@ -105,7 +105,7 @@ extern "C" fn yad_open(
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_close(v: &Volume, handle: *mut Node) {
+extern "C" fn yad_close(v: &Volume, handle: *mut OpenFile) {
     operation(|| {
         let node = v
             .open_files
@@ -118,7 +118,7 @@ extern "C" fn yad_close(v: &Volume, handle: *mut Node) {
     });
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_info(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
+extern "C" fn yad_info(v: &Volume, node: &OpenFile, info: &mut FileInfo) -> i32 {
     operation(|| {
         *info = v.info(&node.entry.lock().unwrap())?;
         Ok(())
@@ -127,7 +127,7 @@ extern "C" fn yad_info(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn yad_read(
     v: &Volume,
-    node: &Node,
+    node: &OpenFile,
     buffer: *mut u8,
     offset: u64,
     length: u32,
@@ -152,7 +152,7 @@ extern "C" fn yad_read(
 #[unsafe(no_mangle)]
 extern "C" fn yad_write(
     v: &Volume,
-    node: &Node,
+    node: &OpenFile,
     buffer: *const u8,
     offset: u64,
     len: u32,
@@ -175,7 +175,7 @@ extern "C" fn yad_write(
 #[unsafe(no_mangle)]
 extern "C" fn yad_resize(
     v: &Volume,
-    node: &Node,
+    node: &OpenFile,
     size: u64,
     allocation: u8,
     info: &mut FileInfo,
@@ -187,7 +187,7 @@ extern "C" fn yad_resize(
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_flush(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
+extern "C" fn yad_flush(v: &Volume, node: &OpenFile, info: &mut FileInfo) -> i32 {
     operation(|| {
         v.flush(node)?;
         *info = v.info(&node.entry.lock().unwrap())?;
@@ -195,11 +195,11 @@ extern "C" fn yad_flush(v: &Volume, node: &Node, info: &mut FileInfo) -> i32 {
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_can_delete(v: &Volume, node: &Node) -> i32 {
+extern "C" fn yad_can_delete(v: &Volume, node: &OpenFile) -> i32 {
     operation(|| v.can_delete(node))
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_remove(v: &Volume, node: &Node) -> i32 {
+extern "C" fn yad_remove(v: &Volume, node: &OpenFile) -> i32 {
     let result = operation(|| v.remove(&mut v.namespace.lock().unwrap(), node));
     if result < 0 {
         eprintln!("Delete on cleanup failed: {result:#x}");
@@ -207,7 +207,7 @@ extern "C" fn yad_remove(v: &Volume, node: &Node) -> i32 {
     result
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_rename(v: &Volume, node: &Node, dest: *const u16, replace: u8) -> i32 {
+extern "C" fn yad_rename(v: &Volume, node: &OpenFile, dest: *const u16, replace: u8) -> i32 {
     operation(|| v.rename(node, unsafe { U16CStr::from_ptr_str(dest) }, replace != 0))
 }
 #[unsafe(no_mangle)]
@@ -220,7 +220,7 @@ extern "C" fn yad_space(v: &Volume, total: &mut u64, free: &mut u64) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn yad_find_entry(
     v: &Volume,
-    parent: &Node,
+    parent: &OpenFile,
     name: *const u16,
     info: &mut FileInfo,
     output: *mut u16,
@@ -234,7 +234,7 @@ extern "C" fn yad_find_entry(
         let ns = v.directory(&path, true)?;
         let child = match name.as_str() {
             "." | ".." if path.as_os_str().is_empty() => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
-            "." => parent.clone(),
+            "." => parent.node.clone(),
             ".." => ns.lookup(path.parent().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?)?,
             leaf if leaf.is_empty() || leaf.contains(['\\', '/', ':']) => {
                 return Err(STATUS_OBJECT_NAME_INVALID);
@@ -266,13 +266,18 @@ extern "C" fn yad_find_entry(
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn yad_directory(v: &Volume, node: &Node, marker: *const u16, page: *mut c_void) -> i32 {
+extern "C" fn yad_directory(
+    v: &Volume,
+    node: &OpenFile,
+    marker: *const u16,
+    page: *mut c_void,
+) -> i32 {
     operation(|| {
         let parent = node.entry.lock().unwrap().key.clone();
         let ns = v.directory(&parent, true)?;
         let mut entries = std::collections::BTreeMap::new();
         if let Some(up) = parent.parent() {
-            entries.insert(".".to_owned(), node.clone());
+            entries.insert(".".to_owned(), node.node.clone());
             entries.insert("..".to_owned(), ns.lookup(up)?);
         }
         let parent_index = key(&parent);
@@ -347,7 +352,7 @@ mod tests {
             let mut info = FileInfo::default();
             let code = yad_find_entry(
                 &v,
-                dir,
+                &OpenFile::new(dir.clone()),
                 crate::wide(name).as_ptr(),
                 &mut info,
                 output.as_mut_ptr(),

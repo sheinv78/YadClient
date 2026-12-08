@@ -455,7 +455,7 @@ fn recall_tracks_local_availability_and_remote_version() -> Result<()> {
     }
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
     let path = Path::new("sample");
-    let node = volume.lookup(path).unwrap();
+    let node = OpenFile::new(volume.lookup(path).unwrap());
     let recalls = |node: &Node| requires_recall(&volume, node);
     assert!(recalls(&node));
     assert!(!recalls(&volume.lookup(Path::new("empty")).unwrap()));
@@ -503,7 +503,7 @@ fn remote_photos_need_every_block_before_explorer_can_read_properties_locally() 
         .files
         .insert("disk:/large.jpg".into(), Some(vec![9; 600_000]));
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let node = volume.lookup(Path::new("large.jpg")).unwrap();
+    let node = OpenFile::new(volume.lookup(Path::new("large.jpg")).unwrap());
     assert!(requires_recall(&volume, &node));
     let mut buffer = [0];
     assert_eq!(volume.read(&node, 0, &mut buffer), Ok(1));
@@ -566,7 +566,7 @@ fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -
         state.files.insert(remote.into(), Some(bytes.clone()));
     }
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let node = volume.lookup(photo).unwrap();
+    let node = OpenFile::new(volume.lookup(photo).unwrap());
     let before = server.state.lock().unwrap().requests;
     let mut buffer = vec![0; 4096];
     for offset in [0, 512, 16_384] {
@@ -584,7 +584,7 @@ fn photo_headers_use_listing_links_and_keep_original_bytes_across_boundaries() -
         assert_eq!(buffer, bytes[offset..offset + 4096]);
     }
     let fresh = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let old = fresh.lookup(photo).unwrap();
+    let old = OpenFile::new(fresh.lookup(photo).unwrap());
     {
         let mut state = server.state.lock().unwrap();
         state.expired_links = false;
@@ -600,7 +600,7 @@ fn repeated_and_concurrent_reads_share_only_complete_blocks_of_one_version() -> 
     let storage = TestRoot::new();
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
     let path = PathBuf::from("Архив").join(LEAF);
-    let lookup = || volume.lookup(&path).unwrap();
+    let lookup = || OpenFile::new(volume.lookup(&path).unwrap());
     let file = lookup();
     let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
     let before = server.state.lock().unwrap().requests;
@@ -677,7 +677,7 @@ fn sequential_reads_share_ranges_without_downloading_the_whole_file_on_open() ->
         .files
         .insert(FILE.into(), Some(expected.clone()));
     let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
-    let file = volume.lookup(&PathBuf::from("Архив").join(LEAF)).unwrap();
+    let file = OpenFile::new(volume.lookup(&PathBuf::from("Архив").join(LEAF)).unwrap());
     let before = server.state.lock().unwrap().requests;
     let mut buffer = vec![0; 65536];
     for (index, chunk) in expected.chunks(buffer.len()).enumerate() {

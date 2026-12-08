@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
-const BLOCK_SIZE: u64 = 512 * 1024;
+pub(super) const BLOCK_SIZE: u64 = 512 * 1024;
 const INITIAL_BLOCK_SIZE: u64 = 64 * 1024;
 const SEQUENTIAL_BLOCKS: usize = 8;
 const SLOTS: usize = 128;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Block {
+    scope: Option<(u64, u64)>,
     file: Identity,
     size: u64,
     start: u64,
@@ -45,7 +46,8 @@ struct Slots {
 impl Slots {
     fn reserve(&mut self, first: Block, requested: usize) -> Vec<Block> {
         let sequential = self.recent.back().is_some_and(|(previous, _)| {
-            previous.file == first.file
+            previous.scope == first.scope
+                && previous.file == first.file
                 && previous.size == first.size
                 && previous.end() == first.start
         });
@@ -149,7 +151,7 @@ impl ReadCache {
         slots
             .recent
             .iter()
-            .filter(|(block, _)| block.size == size && block.file == *file)
+            .filter(|(block, _)| block.scope.is_none() && block.size == size && block.file == *file)
             .count() as u64
             == needed
     }
@@ -159,6 +161,7 @@ impl ReadCache {
         disk: &dyn CloudStorage,
         file: &Identity,
         size: u64,
+        scope: Option<(u64, u64)>,
         mut start: u64,
         mut out: &mut [u8],
     ) -> Result<()> {
@@ -169,6 +172,7 @@ impl ReadCache {
                 start / BLOCK_SIZE * BLOCK_SIZE
             };
             let block = Block {
+                scope,
                 file: file.clone(),
                 size,
                 start: block_start,
@@ -219,12 +223,14 @@ impl ReadCache {
         out: &mut [u8],
     ) -> Result<()> {
         let first = &blocks[0];
-        let mut input = disk.open_listed_range(
-            &first.file,
-            first.size as i64,
-            first.start as i64,
-            blocks.last().unwrap().end() as i64,
-        )?;
+        let size = first.size as i64;
+        let start = first.start as i64;
+        let end = blocks.last().unwrap().end() as i64;
+        let mut input = if first.scope.is_some() {
+            disk.open_range(&first.file, size, start, end)?
+        } else {
+            disk.open_listed_range(&first.file, size, start, end)?
+        };
         // Даже при упреждающем чтении в памяти находится только один блок ответа.
         let mut buffer = vec![0; blocks.iter().map(Block::length).max().unwrap()];
         for (index, block) in blocks.iter().enumerate() {
@@ -258,6 +264,7 @@ mod tests {
     fn evicts_the_least_recently_read_slot_and_removes_the_scratch_file() -> Result<()> {
         let directory = crate::tests::TestRoot::new();
         let key = |n: usize| Block {
+            scope: None,
             file: Identity {
                 path: "disk:/sample".into(),
                 version: "one".into(),

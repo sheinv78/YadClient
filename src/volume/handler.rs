@@ -196,7 +196,12 @@ impl Volume {
         Ok((node, info))
     }
 
-    pub(super) fn read(&self, node: &Node, offset: i64, out: &mut [u8]) -> OperationResult<u32> {
+    pub(super) fn read(
+        &self,
+        node: &OpenFile,
+        offset: i64,
+        out: &mut [u8],
+    ) -> OperationResult<u32> {
         if offset < 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -213,20 +218,22 @@ impl Volume {
                 .map_err(|e| status(e.into()))?;
         } else {
             let id = e.resource.identity();
-            let versioned = e.resource.versioned();
+            let versioned = e.resource.versioned() && !id.version.is_empty();
+            let scope = (!versioned).then_some((node.read_id, e.content_generation));
             drop(e);
-            if versioned && !id.version.is_empty() {
-                let was_cached = self.reads.contains_entire_file(&id, length);
+            if versioned || count < cache::BLOCK_SIZE as usize {
+                let was_cached = versioned && self.reads.contains_entire_file(&id, length);
                 self.reads
                     .read(
                         self.disk.as_ref(),
                         &id,
                         length,
+                        scope,
                         offset as u64,
                         &mut out[..count],
                     )
                     .map_err(status)?;
-                if !was_cached && self.reads.contains_entire_file(&id, length) {
+                if versioned && !was_cached && self.reads.contains_entire_file(&id, length) {
                     let path = node.entry.lock().unwrap().key.clone();
                     self.recall_updates
                         .lock()
