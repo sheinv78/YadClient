@@ -58,6 +58,27 @@ public static Button[] Buttons(int process, string processName) {
     }, IntPtr.Zero);
     return found.ToArray();
 }
+public static string[] VisibleText(int process) {
+    var lines = new System.Collections.Generic.List<string>();
+    var text = new System.Text.StringBuilder(512);
+    EnumWindows((root, _) => {
+        int pid; GetWindowThreadProcessId(root, out pid);
+        if (pid != process) return true;
+        GetWindowText(root, text, text.Capacity);
+        lines.Add(text.ToString());
+        EnumChildWindows(root, (item, unused) => {
+            GetClassName(item, text, text.Capacity);
+            if (text.ToString() != "Static" && text.ToString() != "Button") return true;
+            if ((GetWindowLong(item, -16) & 0x10000000) == 0) return true;
+            IntPtr result;
+            SendMessageTimeout(item, 13, (IntPtr)text.Capacity, text, 2, 300, out result);
+            if (text.Length > 0) lines.Add(text.ToString());
+            return true;
+        }, IntPtr.Zero);
+        return true;
+    }, IntPtr.Zero);
+    return lines.ToArray();
+}
 '@
 $expectedGui = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Programs', 'YadClient', 'yadclient-gui.exe')
 $previous = @(Get-Process yadclient-gui -ErrorAction SilentlyContinue)
@@ -148,15 +169,39 @@ try {
         if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[0-9a-f]{64}$') {
             throw 'Cannot verify the published installer in the Windows confirmation dialog.'
         }
-        $confirmed = $false
+        $confirmations = 0
+        $downloadClicks = 1
+        $lastClick = [DateTime]::UtcNow
         do {
             $setupProcess = Get-Process 'YadClient-setup' -ErrorAction SilentlyContinue | Where-Object Path -eq $download | Select-Object -First 1
             if ($setupProcess) { break }
-            if (!$confirmed -and (Test-Path -LiteralPath $download)) {
+            if ($downloadClicks -lt 3 -and ([DateTime]::UtcNow - $lastClick).TotalSeconds -ge 5 -and !(Test-Path -LiteralPath $download)) {
+                $offer = [YadClientTest.SetupWindow]::Buttons($interactive.Id, $processName) |
+                    Where-Object { $_.Enabled -and $_.Name -ceq 'Update' } | Select-Object -First 1
+                if ($offer) {
+                    Press-Control $offer.Handle
+                    $downloadClicks++
+                    $lastClick = [DateTime]::UtcNow
+                }
+            }
+            # Burn может передать управление интерфейсу в кэше Windows Installer.
+            if (Test-Path -LiteralPath $download) {
+                $wizard = Get-Process wixstdba -ErrorAction SilentlyContinue |
+                    Where-Object { $_.StartTime -ge $interactive.StartTime -and $_.MainWindowTitle -like '*YadClient*' } |
+                    Select-Object -First 1
+                if ($wizard) {
+                    if (('sha256:' + (Get-FileHash -LiteralPath $download).Hash.ToLowerInvariant()) -cne $asset[0].digest) {
+                        throw 'Downloaded installer differs from the release.'
+                    }
+                    $setupProcess = $wizard
+                    break
+                }
+            }
+            if (([DateTime]::UtcNow - $lastClick).TotalSeconds -ge 3 -and (Test-Path -LiteralPath $download)) {
                 # Windows может запросить подтверждение открытия файла с меткой интернет-зоны.
                 $runButton = [YadClientTest.SetupWindow]::Buttons($interactive.Id, $processName) |
                     Where-Object { $_.Enabled -and $_.Name -in 'Run','Запустить' } | Select-Object -First 1
-                if ($runButton) {
+                if ($runButton -and $confirmations -lt 3) {
                     $digest = 'sha256:' + (Get-FileHash -LiteralPath $download).Hash.ToLowerInvariant()
                     if ($digest -cne $asset[0].digest) { throw 'Downloaded installer differs from the release.' }
                     if ($env:YADCLIENT_TEST_RUNNER -ne 'github-hosted') { throw 'Use an isolated GitHub runner for the Windows prompt.' }
@@ -170,13 +215,19 @@ try {
                         [YadClientTest.SetupWindow]::WindowFromPoint($point) -ne $runButton.Handle) { throw 'Cannot reach the Windows confirmation button.' }
                     [YadClientTest.SetupWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
                     [YadClientTest.SetupWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-                    $confirmed = $true
+                    $confirmations++
+                    $lastClick = [DateTime]::UtcNow
                     Write-Host 'Confirmed the Windows prompt for the verified release installer.'
                 }
             }
             Start-Sleep -Milliseconds 150
         } while ([DateTime]::UtcNow -lt $deadline)
-        if (!$setupProcess) { throw 'The client did not launch the downloaded installer.' }
+        if (!$setupProcess) {
+            $dialogs = [YadClientTest.SetupWindow]::VisibleText($interactive.Id) -join ' | '
+            $size = if (Test-Path -LiteralPath $download) { (Get-Item -LiteralPath $download).Length } else { 0 }
+            $processes = @(Get-Process wixstdba,YadClient-setup -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Path)" }) -join ', '
+            throw "Installer did not start. Downloaded bytes: $size. Windows confirmations: $confirmations. Setup processes: [$processes]. Client dialogs: $dialogs"
+        }
         $interactive = $setupProcess
         $processName = 'wixstdba'
     }
