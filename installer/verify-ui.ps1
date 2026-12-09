@@ -229,6 +229,8 @@ try {
             throw "Installer did not start. Downloaded bytes: $size. Windows confirmations: $confirmations. Setup processes: [$processes]. Client dialogs: $dialogs"
         }
         $interactive = $setupProcess
+        # Get-Process теряет код выхода завершившегося процесса, если дескриптор ещё не был открыт.
+        $null = $interactive.Handle
         $processName = 'wixstdba'
     }
     $license = Find-Control CheckBox '(license|лиценз)'
@@ -253,7 +255,8 @@ try {
         if (!$Launch) { Press-Control $choice }
         Press-Control (Find-Control Button '^(Finish|Готово|Завершить)$')
     }
-    if (!$interactive.WaitForExit(30000) -or $interactive.ExitCode -ne 0) { throw 'Interactive setup did not finish.' }
+    if (!$interactive.WaitForExit(60000)) { throw "Interactive setup is still running (PID $($interactive.Id))." }
+    if ($interactive.ExitCode -ne 0) { throw "Interactive setup returned [$($interactive.ExitCode)]." }
     $timeout = if ($Launch) { 15 } else { 2 }
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
     do {
@@ -268,8 +271,15 @@ try {
     if ($ReplacingProcessId -and $apps[0].Id -eq $ReplacingProcessId) {
         throw 'The old desktop client still owns the installed executable.'
     }
-    if ($FromClientToVersion -and !$apps[0].MainWindowTitle.EndsWith("($FromClientToVersion)")) {
-        throw "Unexpected desktop version after updating: $($apps[0].MainWindowTitle)"
+    if ($FromClientToVersion) {
+        if ($apps[0].Path -ne $expectedGui -or !$apps[0].MainWindowTitle.EndsWith("($FromClientToVersion)")) {
+            throw "Unexpected desktop after updating: $($apps[0].Path) $($apps[0].MainWindowTitle)"
+        }
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $products = @($installer.RelatedProducts('{B46BBDA0-C4D4-4261-8DE2-AEA03166750E}'))
+        if ($products.Count -ne 1 -or $installer.ProductInfo($products[0], 'VersionString') -ne $FromClientToVersion) {
+            throw "Windows Installer did not register a single YadClient $FromClientToVersion installation."
+        }
     }
 } finally {
     if (!$interactive.HasExited) { $interactive.Kill(); $interactive.WaitForExit() }
