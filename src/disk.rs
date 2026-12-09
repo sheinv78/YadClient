@@ -575,6 +575,7 @@ fn new_empty_upload_is_direct_and_recovers_legacy_staging_and_conflicts() -> Res
         revision: None,
         md5: None,
         etag: None,
+        mail_content_hash: None,
     };
     server.state.lock().unwrap().fail_move = true;
     let saved = disk.publish(&op, &original, &payload)?;

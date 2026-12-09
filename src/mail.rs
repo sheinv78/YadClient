@@ -10,7 +10,7 @@ use crate::{
     provider::{Identity, Kind, ROOT, Resource, User},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use properties::{Properties, strong_tag};
+use properties::{Properties, is_mail_content_hash, strong_tag};
 use reqwest::{
     Method, StatusCode, Url,
     blocking::{Client, RequestBuilder, Response},
@@ -343,6 +343,9 @@ impl CloudStorage for MailDisk {
             return Err("Invalid file range".into());
         }
         let mut url = self.url(&id.path)?;
+        // Mail.ru возвращает хеш без кавычек. Сверяем его с ответом на каждый
+        // запрос диапазона, чтобы в кэш попали только байты ожидаемой версии.
+        let verify_hash = is_mail_content_hash(&id.version);
         for _ in 0..6 {
             let mut request = self
                 .client
@@ -352,7 +355,10 @@ impl CloudStorage for MailDisk {
             if url.origin() == self.base.origin() {
                 request = request.header(header::AUTHORIZATION, self.authorization.clone());
             }
-            let response = Self::send(Self::condition(request, &id.version)?)?;
+            if !verify_hash {
+                request = Self::condition(request, &id.version)?;
+            }
+            let response = Self::send(request)?;
             if response.status().is_redirection() {
                 let location = response
                     .headers()
@@ -363,11 +369,13 @@ impl CloudStorage for MailDisk {
                 continue;
             }
             let response = Self::expect(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT])?;
-            if strong_tag(&id.version)
-                && response
-                    .headers()
-                    .get(header::ETAG)
-                    .is_some_and(|tag| tag.as_bytes() != id.version.as_bytes())
+            let tag = response
+                .headers()
+                .get(header::ETAG)
+                .map(HeaderValue::as_bytes);
+            if (verify_hash && tag != Some(id.version.as_bytes()))
+                || (strong_tag(&id.version)
+                    && tag.is_some_and(|value| value != id.version.as_bytes()))
             {
                 return Err("WebDAV file changed during download".into());
             }

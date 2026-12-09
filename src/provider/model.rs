@@ -46,6 +46,8 @@ pub struct Resource {
     pub md5: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_content_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -61,6 +63,7 @@ impl Resource {
             Kind::File => self
                 .etag
                 .clone()
+                .or_else(|| self.mail_content_hash.clone())
                 .or_else(|| self.md5.clone())
                 .or_else(|| self.revision.map(|n| n.to_string()))
                 .unwrap_or_else(|| self.modified.clone()),
@@ -83,6 +86,7 @@ impl Resource {
 
     pub fn versioned(&self) -> bool {
         self.etag.is_some()
+            || self.mail_content_hash.is_some()
             || self.md5.as_ref().is_some_and(|s| !s.is_empty())
             || self.revision.is_some()
     }

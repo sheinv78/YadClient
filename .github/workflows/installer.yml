@@ -71,6 +71,8 @@ jobs:
             if ($LASTEXITCODE) { throw 'Concurrent Mail.ru and Yandex drive test failed.' }
             cargo test --locked --lib small_reads_of_unversioned_photos_are_batched_per_open -- --ignored
             if ($LASTEXITCODE) { throw 'Small WebDAV reads regression failed.' }
+            cargo test --locked --lib reopening_photo_with_mail_content_hash_reuses_downloaded_bytes -- --ignored
+            if ($LASTEXITCODE) { throw 'Repeated WebDAV photo read failed.' }
             cargo test --locked --lib installed_library_selects_its_matching_driver -- --ignored
             if ($LASTEXITCODE) { throw 'WinFsp runtime and driver do not match.' }
             cargo test --locked --test desktop one_window_switches_clouds_and_keeps_each_login_and_drive_letter -- --ignored

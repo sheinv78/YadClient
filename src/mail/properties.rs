@@ -69,6 +69,10 @@ pub(super) fn strong_tag(value: &str) -> bool {
             .all(|b| b >= 0x21 && b != b'"' && b != 0x7f)
 }
 
+pub(super) fn is_mail_content_hash(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn timestamp(value: &str) -> Result<String> {
     Ok(OffsetDateTime::parse(value, &Rfc2822)
         .or_else(|_| OffsetDateTime::parse(value, &Rfc3339))?
@@ -87,6 +91,7 @@ fn properties(response: IXmlNode, base: &Url) -> Result<Properties> {
         revision: None,
         md5: None,
         etag: None,
+        mail_content_hash: None,
     };
     let (mut available, mut used) = (None, None);
     let mut typed = false;
@@ -107,6 +112,9 @@ fn properties(response: IXmlNode, base: &Url) -> Result<Properties> {
                 }
                 "getcontentlength" if !text.is_empty() => resource.size = Some(text.parse()?),
                 "getetag" if strong_tag(text) => resource.etag = Some(text.into()),
+                "getetag" if is_mail_content_hash(text) => {
+                    resource.mail_content_hash = Some(text.into())
+                }
                 "getlastmodified" if !text.is_empty() => resource.modified = timestamp(text)?,
                 "creationdate" if !text.is_empty() => resource.created = timestamp(text)?,
                 "quota-available-bytes" => available = text.parse().ok(),

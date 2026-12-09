@@ -29,7 +29,15 @@ fn configured_mail_account_reads_a_track_header() -> Result<()> {
     Ok(())
 }
 
-fn etag(data: &[u8]) -> String {
+const PHOTO_PATH: &str = "disk:/photo.png";
+
+fn etag(path: &str, data: &[u8]) -> String {
+    if path == PHOTO_PATH {
+        return format!(
+            "00000000{}",
+            journal::copy_digest(data, io::sink()).unwrap()
+        );
+    }
     format!(
         "\"opaque-{}\"",
         journal::copy_digest(data, io::sink()).unwrap()
@@ -52,7 +60,7 @@ fn row(path: &str, data: Option<&Vec<u8>>, include_etag: bool) -> String {
         Some(data) => {
             let mut props = format!("<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength>", data.len());
             if include_etag {
-                props.push_str(&format!("<D:getetag>{}</D:getetag>", etag(data)));
+                props.push_str(&format!("<D:getetag>{}</D:getetag>", etag(path, data)));
             }
             props
         }
@@ -87,7 +95,7 @@ fn respond(
         || headers.get("if-match").is_some_and(|tag| {
             existing
                 .and_then(Option::as_ref)
-                .is_none_or(|v| etag(v) != *tag)
+                .is_none_or(|v| etag(&path, v) != *tag)
         })
     {
         return send(socket, "412 Precondition Failed", "", &[]);
@@ -126,13 +134,17 @@ fn respond(
                 .unwrap();
             let start: usize = start.parse().unwrap();
             let end: usize = end.parse().unwrap();
+            let tag_header = if state.omit_revision {
+                String::new()
+            } else {
+                format!("ETag: {}\r\n", etag(&path, data))
+            };
             send(
                 socket,
                 "206 Partial Content",
                 &format!(
-                    "Content-Range: bytes={start}-{end}/{}\r\nETag: {}\r\n",
-                    data.len(),
-                    etag(data)
+                    "Content-Range: bytes={start}-{end}/{}\r\n{tag_header}",
+                    data.len()
                 ),
                 &data[start..=end],
             );
@@ -161,7 +173,7 @@ fn respond(
                 if headers["overwrite"] == "F" {
                     return send(socket, "412 Precondition Failed", "", &[]);
                 }
-                assert!(headers["if"].contains(&etag(other.as_ref().unwrap())));
+                assert!(headers["if"].contains(&etag(&dest, other.as_ref().unwrap())));
             }
             let data = state.files.remove(&path).unwrap();
             state.files.insert(dest, data);
@@ -320,12 +332,14 @@ fn small_reads_of_unversioned_photos_are_batched_per_open() -> Result<()> {
     with_drive(volume, crate::drive::preferred(), |root| {
         let path = root.join("photo.jpg");
         let mut file = fs::File::open(&path)?;
+        // Windows может прочитать часть файла при открытии дескриптора.
+        let downloads_at_open = server.state.lock().unwrap().downloads;
         let mut buf = [0; 4096];
         for chunk in expected.chunks(buf.len()) {
             file.read_exact(&mut buf[..chunk.len()])?;
             assert_eq!(chunk, &buf[..chunk.len()]);
         }
-        assert_eq!(server.state.lock().unwrap().downloads, 3);
+        assert!(server.state.lock().unwrap().downloads - downloads_at_open <= 3);
         drop(file);
         server
             .state
@@ -383,6 +397,65 @@ fn mail_drive_reads_and_writes_through_windows() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(fs::read(yandex_root.join("untouched.txt"))?, b"cloud only");
+        Ok(())
+    })
+}
+
+#[test]
+fn mail_content_hash_requires_a_matching_tag_on_each_download() -> Result<()> {
+    let server = Server::with_responder(respond);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(PHOTO_PATH.into(), Some(b"first".to_vec()));
+    let disk = disk(&server)?;
+    let photo = disk.resource(PHOTO_PATH)?.unwrap();
+    assert!(photo.versioned());
+    assert!(photo.etag.is_none());
+    let mut bytes = Vec::new();
+    disk.open_range(&photo.identity(), 5, 0, 5)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"first");
+    server.state.lock().unwrap().omit_revision = true;
+    assert!(disk.open_range(&photo.identity(), 5, 0, 5).is_err());
+    {
+        let mut state = server.state.lock().unwrap();
+        state.omit_revision = false;
+        state
+            .files
+            .insert(PHOTO_PATH.into(), Some(b"other".to_vec()));
+    }
+    assert!(disk.open_range(&photo.identity(), 5, 0, 5).is_err());
+    let updated = disk.resource(PHOTO_PATH)?.unwrap();
+    bytes.clear();
+    disk.open_range(&updated.identity(), 5, 0, 5)?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"other");
+    Ok(())
+}
+
+#[test]
+#[ignore = "mounts a temporary WinFsp drive using a local WebDAV server"]
+fn reopening_photo_with_mail_content_hash_reuses_downloaded_bytes() -> Result<()> {
+    let server = Server::with_responder(respond);
+    let storage = TestRoot::new();
+    let expected = vec![73; 2_446_921];
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(PHOTO_PATH.into(), Some(expected.clone()));
+    let volume = crate::volume::Volume::new(disk(&server)?, "fixture", EMAIL, &storage.0)?;
+    with_drive(volume, crate::drive::preferred(), |root| {
+        let path = root.join("photo.png");
+        assert_eq!(fs::read(&path)?, expected);
+        let downloads = server.state.lock().unwrap().downloads;
+        assert!(downloads > 0);
+        assert_eq!(fs::read(&path)?, expected);
+        assert_eq!(server.state.lock().unwrap().downloads, downloads);
         Ok(())
     })
 }

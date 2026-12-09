@@ -115,6 +115,7 @@ fn make_resource(path: String, kind: Kind) -> Resource {
         revision: None,
         md5: None,
         etag: None,
+        mail_content_hash: None,
     }
 }
 
