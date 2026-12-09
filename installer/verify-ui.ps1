@@ -13,6 +13,11 @@ public delegate bool EnumWindow(IntPtr window, IntPtr context);
 [DllImport("user32")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
 [DllImport("user32")] public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
 [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr window);
+[StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+[DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr window);
+[DllImport("user32")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32")] public static extern IntPtr WindowFromPoint(Point point);
+[DllImport("user32")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 [DllImport("user32")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 [DllImport("user32")] static extern bool EnumWindows(EnumWindow callback, IntPtr context);
 [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent, EnumWindow callback, IntPtr context);
@@ -138,9 +143,37 @@ try {
         Press-Control (Find-Control Button '^Update$')
         $deadline = [DateTime]::UtcNow.AddMinutes(3)
         $download = Join-Path $env:LOCALAPPDATA 'YadClient/updates/YadClient-setup.exe'
+        $release = Invoke-RestMethod "https://api.github.com/repos/sheinv78/YadClient/releases/tags/v$FromClientToVersion"
+        $asset = @($release.assets | Where-Object name -ceq $Package)
+        if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'Cannot verify the published installer in the Windows confirmation dialog.'
+        }
+        $confirmed = $false
         do {
             $setupProcess = Get-Process 'YadClient-setup' -ErrorAction SilentlyContinue | Where-Object Path -eq $download | Select-Object -First 1
             if ($setupProcess) { break }
+            if (!$confirmed -and (Test-Path -LiteralPath $download)) {
+                # Windows может запросить подтверждение открытия файла с меткой интернет-зоны.
+                $runButton = [YadClientTest.SetupWindow]::Buttons($interactive.Id, $processName) |
+                    Where-Object { $_.Enabled -and $_.Name -in 'Run','Запустить' } | Select-Object -First 1
+                if ($runButton) {
+                    $digest = 'sha256:' + (Get-FileHash -LiteralPath $download).Hash.ToLowerInvariant()
+                    if ($digest -cne $asset[0].digest) { throw 'Downloaded installer differs from the release.' }
+                    if ($env:YADCLIENT_TEST_RUNNER -ne 'github-hosted') { throw 'Use an isolated GitHub runner for the Windows prompt.' }
+                    $dialog = [YadClientTest.SetupWindow]::GetAncestor($runButton.Handle, 2)
+                    [void][YadClientTest.SetupWindow]::SetForegroundWindow($dialog)
+                    $rect = Get-Bounds $runButton.Handle
+                    $point = [YadClientTest.SetupWindow+Point]::new()
+                    $point.X = [int](($rect.Left + $rect.Right) / 2)
+                    $point.Y = [int](($rect.Top + $rect.Bottom) / 2)
+                    if (![YadClientTest.SetupWindow]::SetCursorPos($point.X, $point.Y) -or
+                        [YadClientTest.SetupWindow]::WindowFromPoint($point) -ne $runButton.Handle) { throw 'Cannot reach the Windows confirmation button.' }
+                    [YadClientTest.SetupWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+                    [YadClientTest.SetupWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+                    $confirmed = $true
+                    Write-Host 'Confirmed the Windows prompt for the verified release installer.'
+                }
+            }
             Start-Sleep -Milliseconds 150
         } while ([DateTime]::UtcNow -lt $deadline)
         if (!$setupProcess) { throw 'The client did not launch the downloaded installer.' }

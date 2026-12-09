@@ -143,16 +143,36 @@ jobs:
           gh release create $tag $setup $english --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md
 
   published-update:
-    needs: publish
+    needs: [verify, publish]
+    if: always() && needs.verify.result == 'success' && (needs.publish.result == 'success' || github.ref == 'refs/heads/main')
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Update an older desktop through About using the published release
+      - name: Select the published release for the desktop test
+        id: candidate
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Release tag differs from the package version.' }
+          } else {
+            $latest = Invoke-RestMethod "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/latest"
+            if ($latest.tag_name -cne "v$version") { exit 0 }
+            # Достаточно проверки на теге, если он указывает на тот же коммит.
+            $tag = git ls-remote origin "refs/tags/v$version"
+            if ($tag -and ($tag -split '\s+')[0] -eq $env:GITHUB_SHA) { exit 0 }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Update an older desktop through About using the published release
+        if: steps.candidate.outputs.version != ''
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          YADCLIENT_TEST_RUNNER: ${{ runner.environment }}
+        run: |
+          $version = $env:RELEASE_VERSION
           # Собираем предыдущую версию с кнопкой обновления только на одноразовой машине.
           foreach ($file in 'Cargo.toml', 'Cargo.lock') {
             $path = (Resolve-Path $file).Path
@@ -175,5 +195,7 @@ jobs:
           $client = Start-Process "$env:LOCALAPPDATA/Programs/YadClient/yadclient-gui.exe" -PassThru
           if (!$client.WaitForInputIdle(15000)) { throw 'Previous desktop did not start.' }
           $log = Join-Path $PWD 'target/installer/published-update.log'
-          ./installer/verify-ui.ps1 -Package "YadClient-$version-x64-en-US.exe" -Log $log -Launch $true -ReplacingProcessId $client.Id -FromClientToVersion $version
+          try {
+            ./installer/verify-ui.ps1 -Package "YadClient-$version-x64-en-US.exe" -Log $log -Launch $true -ReplacingProcessId $client.Id -FromClientToVersion $version
+          } catch { Write-Output "::error::$($_.Exception.Message)"; throw }
           if ((Get-FileHash $settings).Hash -ne $before) { throw 'Updating changed the saved settings.' }
