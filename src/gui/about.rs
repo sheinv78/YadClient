@@ -36,7 +36,7 @@ unsafe extern "system" fn clicked(
     0
 }
 
-pub(super) fn show(window: HWND, language: Language) -> Result<()> {
+pub(super) fn show(window: HWND, language: Language) -> Result<bool> {
     let title = wide(language.text(Text::About));
     let heading = wide(concat!("YadClient ", env!("CARGO_PKG_VERSION")));
     let content = wide(format!(
@@ -44,6 +44,11 @@ pub(super) fn show(window: HWND, language: Language) -> Result<()> {
         language.text(Text::SourceCode),
         language.text(Text::VirtualFilesystem)
     ));
+    let check = wide(language.text(Text::CheckUpdates));
+    let button = TASKDIALOG_BUTTON {
+        nButtonID: super::CHECK_UPDATES,
+        pszButtonText: check.as_ptr(),
+    };
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: window,
@@ -52,6 +57,9 @@ pub(super) fn show(window: HWND, language: Language) -> Result<()> {
             | TDF_POSITION_RELATIVE_TO_WINDOW
             | TDF_ALLOW_DIALOG_CANCELLATION,
         dwCommonButtons: TDCBF_OK_BUTTON,
+        cButtons: 1,
+        pButtons: &button,
+        nDefaultButton: 1,
         pszWindowTitle: title.as_ptr(),
         pszMainInstruction: heading.as_ptr(),
         Anonymous1: TASKDIALOGCONFIG_0 {
@@ -61,10 +69,11 @@ pub(super) fn show(window: HWND, language: Language) -> Result<()> {
         pfCallback: Some(clicked),
         ..unsafe { mem::zeroed() }
     };
+    let mut selected = 0;
     let hr =
-        unsafe { TaskDialogIndirect(&config, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) };
+        unsafe { TaskDialogIndirect(&config, &mut selected, ptr::null_mut(), ptr::null_mut()) };
     if hr < 0 {
         return Err(format!("Cannot open About dialog: {hr:#x}").into());
     }
-    Ok(())
+    Ok(selected == super::CHECK_UPDATES)
 }

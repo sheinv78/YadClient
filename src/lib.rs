@@ -13,6 +13,7 @@ mod names;
 mod provider;
 mod runtime;
 mod settings;
+mod update;
 mod volume;
 
 #[cfg(test)]
@@ -28,6 +29,26 @@ use std::path::Path;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
+
+fn sha256(value: &[u8]) -> Result<[u8; 32]> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut digest = [0; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            value.as_ptr(),
+            value.len().try_into()?,
+            digest.as_mut_ptr(),
+            32,
+        )
+    };
+    if status < 0 {
+        return Err(format!("SHA-256 hash error 0x{status:08X}").into());
+    }
+    Ok(digest)
+}
 
 mod gui;
 pub use gui::desktop;

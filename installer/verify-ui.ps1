@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Package,
     [Parameter(Mandatory)][string]$Log,
     [Parameter(Mandatory)][bool]$Launch,
-    [int]$ReplacingProcessId = 0
+    [int]$ReplacingProcessId = 0,
+    [string]$FromClientToVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,7 +76,7 @@ if ($bundle) {
     $processName = 'msiexec'
     foreach ($argument in '/i', $Package, '/norestart', '/l*v', $Log) { $start.ArgumentList.Add($argument) }
 }
-$interactive = [Diagnostics.Process]::Start($start)
+$interactive = if ($FromClientToVersion) { Get-Process -Id $ReplacingProcessId } else { [Diagnostics.Process]::Start($start) }
 function Find-Control([string]$Type, [string]$Pattern) {
     $deadline = [DateTime]::UtcNow.AddSeconds(55)
     do {
@@ -130,6 +131,22 @@ function Test-LaunchButton([IntPtr]$Button, [IntPtr]$Close, [string]$Caption) {
 }
 
 try {
+    if ($FromClientToVersion) {
+        $processName = $interactive.ProcessName
+        Press-Control (Find-Control Button '^About$')
+        Press-Control (Find-Control Button '^Check for updates$')
+        Press-Control (Find-Control Button '^Update$')
+        $deadline = [DateTime]::UtcNow.AddMinutes(3)
+        $download = Join-Path $env:LOCALAPPDATA 'YadClient/updates/YadClient-setup.exe'
+        do {
+            $setupProcess = Get-Process 'YadClient-setup' -ErrorAction SilentlyContinue | Where-Object Path -eq $download | Select-Object -First 1
+            if ($setupProcess) { break }
+            Start-Sleep -Milliseconds 150
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (!$setupProcess) { throw 'The client did not launch the downloaded installer.' }
+        $interactive = $setupProcess
+        $processName = 'wixstdba'
+    }
     $license = Find-Control CheckBox '(license|лиценз)'
     if ([YadClientTest.SetupWindow]::SendMessage($license, 0xF0, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 1) {
         Press-Control $license
@@ -166,6 +183,9 @@ try {
     }
     if ($ReplacingProcessId -and $apps[0].Id -eq $ReplacingProcessId) {
         throw 'The old desktop client still owns the installed executable.'
+    }
+    if ($FromClientToVersion -and !$apps[0].MainWindowTitle.EndsWith("($FromClientToVersion)")) {
+        throw "Unexpected desktop version after updating: $($apps[0].MainWindowTitle)"
     }
 } finally {
     if (!$interactive.HasExited) { $interactive.Kill(); $interactive.WaitForExit() }

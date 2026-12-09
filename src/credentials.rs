@@ -16,7 +16,6 @@ use std::io::{self, IsTerminal, Write};
 use std::{mem, ptr, slice, str};
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, HANDLE};
 use windows_sys::Win32::Security::Credentials::*;
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::core::w;
@@ -121,22 +120,7 @@ fn input(label: &str) -> Result<String> {
 }
 
 pub(crate) fn sha256_base64url(value: &str) -> Result<String> {
-    let mut digest = [0; 32];
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            ptr::null(),
-            0,
-            value.as_ptr(),
-            value.len().try_into()?,
-            digest.as_mut_ptr(),
-            32,
-        )
-    };
-    if status < 0 {
-        return Err(format!("SHA-256 hash error 0x{status:08X}").into());
-    }
-    Ok(URL_SAFE_NO_PAD.encode(digest))
+    Ok(URL_SAFE_NO_PAD.encode(crate::sha256(value.as_bytes())?))
 }
 
 pub struct Authorization {

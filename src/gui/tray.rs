@@ -117,6 +117,11 @@ impl Tray {
         }
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, ABOUT, language.text(Text::About));
+        add(
+            MF_STRING,
+            super::CHECK_UPDATES,
+            language.text(Text::CheckUpdates),
+        );
         add(MF_STRING, EXIT, language.text(Text::Exit));
         let mut position = POINT { x: 0, y: 0 };
         unsafe {
@@ -135,6 +140,21 @@ impl Tray {
             DestroyMenu(menu);
             PostMessageW(self.data.hWnd, WM_NULL, 0, 0);
             Ok(choice)
+        }
+    }
+
+    pub(super) fn notify_update(&self, title: &str, body: &str) {
+        let mut data = self.data;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (slot, unit) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *slot = unit;
+        }
+        for (slot, unit) in data.szInfo.iter_mut().zip(body.encode_utf16()) {
+            *slot = unit;
+        }
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 }
@@ -160,6 +180,7 @@ pub fn show(window: HWND) {
 
 pub fn on_click(event: u32) -> Option<i32> {
     match event {
+        NIN_BALLOONUSERCLICK => Some(super::CHECK_UPDATES),
         WM_CONTEXTMENU | WM_RBUTTONUP => Some(super::MENU),
         NIN_SELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => Some(SHOW),
         key if key == NIN_SELECT + 1 => Some(SHOW),

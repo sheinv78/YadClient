@@ -141,3 +141,39 @@ jobs:
             "[Полная история изменений / Changelog](https://github.com/$env:GITHUB_REPOSITORY/blob/$tag/CHANGELOG.md)"
           ) | Set-Content -LiteralPath release-notes.md -Encoding utf8
           gh release create $tag $setup $english --repo $env:GITHUB_REPOSITORY --verify-tag --title "YadClient $version" --notes-file release-notes.md
+
+  published-update:
+    needs: publish
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update an older desktop through About using the published release
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          # Собираем предыдущую версию с кнопкой обновления только на одноразовой машине.
+          foreach ($file in 'Cargo.toml', 'Cargo.lock') {
+            $path = (Resolve-Path $file).Path
+            $contents = [IO.File]::ReadAllText($path)
+            $pattern = '(?m)(^name = "yadclient"\r?\nversion = ")' + [regex]::Escape($version) + '"'
+            if ($contents -notmatch $pattern) { throw "Missing version in $file" }
+            [IO.File]::WriteAllText($path, ($contents -replace $pattern, '${1}0.0.1"'))
+          }
+          ./installer/build.ps1
+          $old = (Resolve-Path 'target/installer/YadClient-0.0.1-x64-en-US.exe').Path
+          $p = Start-Process $old -ArgumentList '/install','/quiet','/norestart' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Fixture installation returned $($p.ExitCode)" }
+          $profileDir = Join-Path $env:LOCALAPPDATA 'YadClient'
+          $null = New-Item -ItemType Directory -Force -Path "$profileDir/updates"
+          # Отложим фоновую проверку, чтобы пройти именно ручной сценарий.
+          Set-Content "$profileDir/updates/checked" ''
+          $settings = Join-Path $profileDir 'desktop.json'
+          '{"language":"en","letter":"X","resume":false}' | Set-Content $settings
+          $before = (Get-FileHash $settings).Hash
+          $client = Start-Process "$env:LOCALAPPDATA/Programs/YadClient/yadclient-gui.exe" -PassThru
+          if (!$client.WaitForInputIdle(15000)) { throw 'Previous desktop did not start.' }
+          $log = Join-Path $PWD 'target/installer/published-update.log'
+          ./installer/verify-ui.ps1 -Package "YadClient-$version-x64-en-US.exe" -Log $log -Launch $true -ReplacingProcessId $client.Id -FromClientToVersion $version
+          if ((Get-FileHash $settings).Hash -ne $before) { throw 'Updating changed the saved settings.' }

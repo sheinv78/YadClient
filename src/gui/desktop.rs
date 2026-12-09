@@ -9,6 +9,7 @@ pub(super) struct Desktop {
     pub(super) tray: tray::Tray,
     pub(super) clouds: Vec<CloudPane>,
     pub(super) selected: usize,
+    pub(super) updates: updates::Updates,
     language: Option<Language>,
 }
 
@@ -26,6 +27,7 @@ impl Desktop {
             tray: tray::Tray::new(window)?,
             clouds,
             selected: 0,
+            updates: updates::Updates::new(window),
             language,
         };
         check(window, AUTOSTART, runtime::gui_startup_enabled()?);
@@ -218,7 +220,12 @@ impl Desktop {
             LETTER => self.clouds[self.selected].letter = self.current().selected_letter(),
             SHOW => tray::show(self.window),
             HIDE => tray::hide(self.window, self.tray.added, self.current().language),
-            ABOUT => about::show(self.window, self.current().language)?,
+            ABOUT => {
+                if about::show(self.window, self.current().language)? {
+                    self.updates.manual(self.current().language);
+                }
+            }
+            CHECK_UPDATES => self.updates.manual(self.current().language),
             LANGUAGE => self.change_language()?,
             AUTOSTART => {
                 if let Err(error) = runtime::gui_startup(checked(self.window, AUTOSTART)) {
@@ -257,6 +264,10 @@ impl Desktop {
     }
 
     pub(super) fn notifications(&mut self) -> Result<()> {
+        if !self.clouds.iter().any(|pane| pane.quitting) {
+            self.updates
+                .receive(self.current().language, &mut self.tray);
+        }
         let mut changed = false;
         for pane in &mut self.clouds {
             match pane.notifications() {

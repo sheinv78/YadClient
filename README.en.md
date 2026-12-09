@@ -8,7 +8,9 @@ YadClient mounts Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) as drives in Window
 
 ## Installation
 
-Download and run **YadClient 0.4.15 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.15/YadClient-0.4.15-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
+Download and run **YadClient 0.4.16 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.16/YadClient-0.4.16-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
+
+Starting with 0.4.16, YadClient checks for updates once a day. Click the tray notification or choose **Check for updates** from the tray menu or the **About** window. Select **Update** to download the verified installer and open the setup wizard. To upgrade from an earlier version, download the installer above.
 
 ## Connect a drive
 

@@ -1,5 +1,6 @@
 mod about;
 mod tray;
+mod updates;
 
 use crate::{
     Error, Provider, Result, credentials, drive,
@@ -50,6 +51,7 @@ const SHOW: i32 = 1021;
 const MENU: i32 = 1022;
 const RESET_TRAY: i32 = 1023;
 const ABOUT: i32 = 1025;
+const CHECK_UPDATES: i32 = 1031;
 const CLOUD: i32 = 1026;
 const PASSWORD_HINT: i32 = 1029;
 const FOOTER_LINE: i32 = 1030;
@@ -1014,6 +1016,9 @@ fn run() -> Result<()> {
             break;
         }
         let result = if msg.hwnd == window && msg.message == WM_TIMER && msg.wParam == 1 {
+            if !app.clouds.iter().any(|pane| pane.quitting) {
+                app.updates.tick(app.current().language);
+            }
             if !app.tray.added {
                 app.update_tray();
             }
