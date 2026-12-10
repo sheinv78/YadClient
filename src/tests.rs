@@ -9,6 +9,99 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[test]
+fn yandex_copies_cloud_entries_without_transferring_contents() -> Result<()> {
+    let server = Server::new();
+    server.state.lock().unwrap().async_writes = true;
+    let disk = server.disk();
+    let source = disk.resource("disk:/Архив")?.unwrap();
+    let dest = "disk:/Архив — копия";
+    disk.copy_new(&source, dest)?;
+    let file = disk.resource(FILE)?.unwrap();
+    let duplicate = "disk:/another.bin";
+    disk.copy_new(&file, duplicate)?;
+    assert!(disk.copy_new(&file, "disk:/untouched.txt").is_err());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.files[&format!("{dest}/{LEAF}")], state.files[FILE]);
+    assert_eq!(state.files[duplicate], state.files[FILE]);
+    assert_eq!(
+        state.files["disk:/untouched.txt"].as_deref(),
+        Some(&b"cloud only"[..])
+    );
+    assert_eq!(state.downloads, 0);
+    assert_eq!(state.completed_operations, 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "creates and removes unique test directories in the signed-in Yandex account"]
+fn configured_yandex_copies_a_directory_on_the_server() -> Result<()> {
+    let disk = disk::Disk::new(&credentials::read()?)?;
+    let root = format!("disk:/YadClient-copy-test-{}", journal::unique_id()?);
+    let source = format!("{root}/source");
+    let dest = format!("{root}/copy");
+    let payload = root.as_bytes();
+    let hash: String = sha256(payload)?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let temp = TestRoot::new();
+    let local = temp.0.join("payload");
+    fs::write(&local, payload)?;
+    disk.mkdir(&root)
+        .map_err(|e| format!("Create test root {root}: {e}"))?;
+    let check = (|| -> Result<()> {
+        disk.mkdir(&source)?;
+        disk.mkdir(&format!("{source}/child"))?;
+        disk.upload_new(&format!("{source}/child/sample"), fs::File::open(local)?)?;
+        let directory = disk.resource(&source)?.ok_or("Missing source directory")?;
+        disk.copy_new(&directory, &dest)
+            .map_err(|e| format!("Copy test directory: {e}"))?;
+        if !disk
+            .resource(&format!("{dest}/child/sample"))?
+            .is_some_and(|r| r.sha256.as_ref() == Some(&hash))
+        {
+            return Err("Copied file SHA-256 was not confirmed".into());
+        }
+        disk.mkdir(&format!("{dest}/existing"))?;
+        if disk.copy_new(&directory, &dest).is_ok()
+            || disk.resource(&format!("{dest}/existing"))?.is_none()
+        {
+            return Err("Provider did not preserve the existing destination".into());
+        }
+        Ok(())
+    })();
+    for path in [
+        format!("{dest}/child/sample"),
+        format!("{source}/child/sample"),
+    ] {
+        if let Some(item) = disk.resource(&path)? {
+            if item.path != path
+                || item.md5.as_deref() != Some(&journal::copy_digest(payload, io::sink())?)
+            {
+                return Err("Test file changed before cleanup".into());
+            }
+            disk.remove(&item)?;
+        }
+    }
+    for path in [
+        format!("{dest}/existing"),
+        format!("{dest}/child"),
+        dest,
+        format!("{source}/child"),
+        source,
+        root,
+    ] {
+        if let Some(entry) = disk.resource(&path)? {
+            if entry.kind != crate::provider::Kind::Dir || !disk.directory_is_empty(&path)? {
+                return Err(format!("Unexpected data in test directory {path}").into());
+            }
+            disk.remove(&entry)?;
+        }
+    }
+    check
+}
+
 fn find_exact_name(path: &Path) -> io::Result<std::ffi::OsString> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -118,6 +211,66 @@ pub(crate) fn check_copy_of_cloud_only_file(server: &Server, root: &Path) -> Res
     Ok(())
 }
 
+fn check_offloaded_copy(server: &Server, root: &Path) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let control = |file: &fs::File, code, input: &[u8], output: &mut [u8]| -> io::Result<()> {
+        let mut count = 0;
+        if unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                code,
+                input.as_ptr().cast(),
+                input.len() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        assert_eq!(count as usize, output.len());
+        Ok(())
+    };
+    let (length, downloads, uploads) = {
+        let state = server.state.lock().unwrap();
+        (
+            state.files[FILE].as_ref().unwrap().len() as u64,
+            state.downloads,
+            state.uploaded_bytes,
+        )
+    };
+    let src = fs::File::open(root.join("Архив").join(LEAF))?;
+    let target = root.join("offload.bin");
+    let dest = fs::File::create_new(&target)?;
+    dest.set_len(length)?;
+    let mut read = [0u8; 32];
+    read[..4].copy_from_slice(&32u32.to_le_bytes());
+    read[24..].copy_from_slice(&length.to_le_bytes());
+    let mut token = [0; 528];
+    control(&src, 0x80016400, &read, &mut token)?;
+    assert_eq!(&token[8..16], &length.to_le_bytes());
+    let mut write = [0u8; 544];
+    write[..4].copy_from_slice(&544u32.to_le_bytes());
+    write[16..24].copy_from_slice(&length.to_le_bytes());
+    write[32..].copy_from_slice(&token[16..]);
+    let mut result = [0; 88];
+    control(&dest, 0x8001a404, &write, &mut result)?;
+    assert_eq!(&result[8..16], &length.to_le_bytes());
+    assert_eq!(&result[32..40], &length.to_le_bytes());
+    drop(dest);
+    wait_for(Duration::from_secs(8), || {
+        let state = server.state.lock().unwrap();
+        state.files.get("disk:/offload.bin") == state.files.get(FILE)
+    })?;
+    assert_eq!(server.state.lock().unwrap().downloads, downloads);
+    assert_eq!(server.state.lock().unwrap().uploaded_bytes, uploads);
+    fs::remove_file(target)?;
+    Ok(())
+}
+
 pub(crate) fn check_new_folder_name(server: &Server, root: &Path) -> Result<()> {
     let placeholder = root.join("Новая папка");
     let final_path = root.join("Проект");
@@ -141,10 +294,106 @@ pub(crate) fn check_new_folder_name(server: &Server, root: &Path) -> Result<()> 
     Ok(())
 }
 
+fn check_unrelated_io_during_delete(server: &Server, root: &Path) -> Result<()> {
+    use std::sync::mpsc;
+    use windows_sys::Win32::Storage::FileSystem::RemoveDirectoryW;
+
+    let (listing_started, listing_waiting) = mpsc::channel();
+    let (release_listing, listing_gate) = mpsc::channel();
+    let (delete_started, delete_waiting) = mpsc::channel();
+    let (release_delete, delete_gate) = mpsc::channel();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.listing_gate = Some(("disk:/slow-delete", listing_started, listing_gate));
+        state.delete_gate = Some(("disk:/slow-delete", delete_started, delete_gate));
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let deletion = scope.spawn(|| {
+            if unsafe { RemoveDirectoryW(wide(root.join("slow-delete")).as_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        for (stage, waiting, release) in [
+            ("CanDelete", listing_waiting, release_listing),
+            ("DELETE", delete_waiting, release_delete),
+        ] {
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| format!("{stage} did not reach the server: {e}"))?;
+            if stage == "CanDelete" {
+                assert!(server.state.lock().unwrap().delete_gate.is_some());
+            }
+            let (done, result) = mpsc::channel();
+            let probe = move || -> Result<()> {
+                let folder = root.join("independent");
+                let names = fs::read_dir(&folder)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                assert!(names.iter().any(|name| name == "marker.txt"));
+                assert_eq!(fs::read(folder.join("marker.txt"))?, b"independent bytes");
+                drop(fs::File::create_new(
+                    folder.join(format!("new-during-{stage}.txt")),
+                )?);
+                Ok(())
+            };
+            scope.spawn(move || {
+                let _ = done.send(probe());
+            });
+            let observed = result.recv_timeout(Duration::from_secs(3));
+            let finished_early = deletion.is_finished();
+            let _ = release.send(());
+            observed
+                .map_err(|e| format!("Unrelated file operations blocked during {stage}: {e}"))??;
+            assert!(
+                !finished_early,
+                "Directory deletion returned during {stage}"
+            );
+        }
+        deletion.join().unwrap()?;
+        Ok(())
+    })?;
+    assert!(!root.join("slow-delete").try_exists()?);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .trash
+            .iter()
+            .any(|(path, _)| path == "disk:/slow-delete")
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "mounts a temporary WinFsp volume in the current Windows session"]
 fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
+    run_mounted_yandex(false)
+}
+
+#[test]
+#[ignore = "requires a Windows test machine running the WinFsp offload driver"]
+fn windows_copy_uses_the_cloud_without_transferring_payloads() -> Result<()> {
+    run_mounted_yandex(true)
+}
+
+fn run_mounted_yandex(require_windows_offload: bool) -> Result<()> {
     let server = Server::new();
+    if require_windows_offload {
+        server.state.lock().unwrap().files.insert(
+            "disk:/aligned.bin".into(),
+            Some(vec![0xa7; 2 * 1024 * 1024]),
+        );
+    }
+    server.state.lock().unwrap().files.extend([
+        ("disk:/slow-delete".into(), None),
+        ("disk:/independent".into(), None),
+        (
+            "disk:/independent/marker.txt".into(),
+            Some(b"independent bytes".to_vec()),
+        ),
+    ]);
     let storage = TestRoot::new();
     let letter = drive::preferred();
     let root = drive::Drive::path(letter);
@@ -156,15 +405,15 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
             server.state.lock().unwrap().listing_gate = Some(("disk:/Архив", started, gate));
         }
         let (ready, mounted) = std::sync::mpsc::channel();
-        let (quit, stop) = std::sync::mpsc::channel();
+        let (quit, stop) = std::sync::mpsc::channel::<()>();
         let dir = storage.0.clone();
         let disk = server.disk();
         let worker = std::thread::spawn(move || {
             volume::Volume::new(disk, "12345", "drive.test", &dir)?.serve(
                 letter,
-                || {
+                |seconds| {
                     !matches!(
-                        stop.recv_timeout(Duration::from_millis(100)),
+                        stop.recv_timeout(Duration::from_millis(100 * u64::from(seconds))),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                     )
                 },
@@ -200,7 +449,31 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                 })?;
                 check_new_document_during_upload(&server, &root)?;
                 check_new_folder_name(&server, &root)?;
+                check_offloaded_copy(&server, &root)?;
+                if require_windows_offload {
+                    let (before_read, before_write) = {
+                        let state = server.state.lock().unwrap();
+                        (state.bytes_requested, state.uploaded_bytes)
+                    };
+                    fs::copy(root.join("aligned.bin"), root.join("windows-copy.bin"))?;
+                    wait_for(Duration::from_secs(8), || {
+                        let state = server.state.lock().unwrap();
+                        state.files.get("disk:/windows-copy.bin")
+                            == state.files.get("disk:/aligned.bin")
+                    })?;
+                    let state = server.state.lock().unwrap();
+                    if (state.bytes_requested, state.uploaded_bytes) != (before_read, before_write)
+                    {
+                        return Err(format!(
+                            "Windows used the byte stream: downloaded {}, uploaded {}",
+                            state.bytes_requested - before_read,
+                            state.uploaded_bytes - before_write
+                        )
+                        .into());
+                    }
+                }
                 check_copy_of_cloud_only_file(&server, &root)?;
+                check_unrelated_io_during_delete(&server, &root)?;
                 let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
                 assert_eq!(fs::read(root.join("Архив").join(LEAF))?, expected);
                 fs::write(root.join("write.txt"), b"a document")?;
@@ -233,14 +506,20 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                 fs::write(root.join("pending.txt"), b"keep these bytes")?;
             } else {
                 assert_eq!(fs::read(root.join("pending.txt"))?, b"keep these bytes");
-                assert_eq!(
-                    server.state.lock().unwrap().files["disk:/pending.txt"].as_deref(),
-                    Some(&b"keep these bytes"[..])
-                );
+                wait_for(Duration::from_secs(8), || {
+                    server
+                        .state
+                        .lock()
+                        .unwrap()
+                        .files
+                        .get("disk:/pending.txt")
+                        .and_then(Option::as_deref)
+                        == Some(&b"keep these bytes"[..])
+                })?;
             }
             Ok(())
         })();
-        let _ = quit.send(());
+        drop(quit);
         let ended = worker.join().unwrap();
         if check.is_err()
             && let Err(error) = &ended
@@ -248,10 +527,9 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
             eprintln!("Volume worker failed: {error}");
         }
         check?;
+        ended?;
         if pass == 0 {
-            assert!(ended.is_err());
-        } else {
-            ended?;
+            assert!(volume::pending_count(&storage.0, "12345")? > 0);
         }
         server.state.lock().unwrap().fail_move = false;
         assert!(drive::available(letter));

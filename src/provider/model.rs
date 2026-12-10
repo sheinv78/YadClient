@@ -45,6 +45,8 @@ pub struct Resource {
     pub revision: Option<u64>,
     pub md5: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_content_hash: Option<String>,

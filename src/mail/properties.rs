@@ -92,6 +92,7 @@ fn properties(response: IXmlNode, base: &Url) -> Result<Properties> {
         md5: None,
         etag: None,
         mail_content_hash: None,
+        sha256: None,
     };
     let (mut available, mut used) = (None, None);
     let mut typed = false;

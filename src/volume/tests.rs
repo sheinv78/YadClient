@@ -12,6 +12,87 @@ fn requires_recall(volume: &Volume, node: &Node) -> bool {
 }
 
 #[test]
+fn stopping_between_uploads_preserves_the_remaining_files_for_reconnect() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    for name in ["one.bin", "two.bin", "three.bin"] {
+        let (node, _) = volume.open(&U16CString::from_str(name)?, true, 0).unwrap();
+        volume
+            .write(&node, 0, name.as_bytes(), false, false)
+            .unwrap();
+        node.entry.lock().unwrap().handles -= 1;
+    }
+    let stopping = || pending_count(&storage.0, "fixture").unwrap() < 3;
+    assert_eq!(volume.retry_until(false, stopping)?, Progress::Syncing);
+    assert_eq!(pending_count(&storage.0, "fixture")?, 2);
+    drop(volume);
+
+    let resumed = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    resumed.retry(false)?;
+    assert_eq!(pending_count(&storage.0, "fixture")?, 0);
+    for name in ["one.bin", "two.bin", "three.bin"] {
+        assert_eq!(
+            server.state.lock().unwrap().files[&format!("disk:/{name}")].as_deref(),
+            Some(name.as_bytes())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn offload_tokens_are_volume_scoped_and_recovery_publishes_only_verified_bytes() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "one", "Test", &storage.0)?;
+    let source = volume.lookup(&Path::new("Архив").join(LEAF)).unwrap();
+    let (token, size) = volume.copy_token(&source, u64::MAX, 0).unwrap();
+    assert!(volume.copy_token(&source, size - 1, 0).is_err());
+    let name = U16CString::from_str("restored.bin")?;
+    let second = Volume::new(server.disk(), "two", "Test", &storage.0)?;
+    let (foreign, _) = second.open(&name, true, 0).unwrap();
+    assert!(second.write_copy(&foreign, token, size).is_err());
+    let (dest, _) = volume.open(&name, true, 0).unwrap();
+    assert!(volume.write_copy(&dest, token, size - 1).is_err());
+    volume.write_copy(&dest, token, size).unwrap();
+    assert_eq!(volume.info(&dest.entry.lock().unwrap()).unwrap().size, size);
+    drop(volume);
+    let restored = Volume::new(server.disk(), "one", "Test", &storage.0)?;
+    restored.retry(true)?;
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.files["disk:/restored.bin"], state.files[FILE]);
+    assert_eq!((state.bytes_requested, state.uploaded_bytes), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn changed_copy_source_preserves_the_local_destination() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "one", "Test", &storage.0)?;
+    let source = volume.lookup(&Path::new("Архив").join(LEAF)).unwrap();
+    let (token, size) = volume.copy_token(&source, u64::MAX, 0).unwrap();
+    let (dest, _) = volume
+        .open(&U16CString::from_str("local.bin")?, true, 0)
+        .unwrap();
+    volume.write(&dest, 0, b"local", false, false).unwrap();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(FILE)
+        .unwrap()
+        .as_mut()
+        .unwrap()[0] ^= 1;
+    assert!(volume.write_copy(&dest, token, size).is_err());
+    let mut buffer = [0; 5];
+    volume.read(&OpenFile::new(dest), 0, &mut buffer).unwrap();
+    assert_eq!(&buffer, b"local");
+    Ok(())
+}
+
+#[test]
 fn confirmed_mutations_keep_warm_siblings_and_moved_file_metadata() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();
@@ -46,9 +127,7 @@ fn confirmed_mutations_keep_warm_siblings_and_moved_file_metadata() -> Result<()
         Err(STATUS_OBJECT_NAME_NOT_FOUND)
     ));
     assert!(Arc::ptr_eq(&file, &volume.lookup(&moved).unwrap()));
-    volume
-        .remove(&mut volume.namespace.lock().unwrap(), &file)
-        .unwrap();
+    volume.remove(&file).unwrap();
     assert!(matches!(
         volume.lookup(&moved),
         Err(STATUS_OBJECT_NAME_NOT_FOUND)
@@ -136,9 +215,7 @@ fn first_child_needs_an_owned_parent_and_cancelling_a_new_folder_is_local() -> R
     let (local, _) = volume.open(&name, true, 1).unwrap();
     let before = server.state.lock().unwrap().requests;
     volume.can_delete(&local).unwrap();
-    volume
-        .remove(&mut volume.namespace.lock().unwrap(), &local)
-        .unwrap();
+    volume.remove(&local).unwrap();
     assert_eq!(server.state.lock().unwrap().requests, before);
     assert_eq!(pending_count(&storage.0, "fixture")?, 0);
 
@@ -211,10 +288,7 @@ fn directory_cleanup_checks_a_single_page_and_preserves_new_remote_children() ->
         }
         state.pages.len()
     };
-    assert_eq!(
-        volume.remove(&mut volume.namespace.lock().unwrap(), &folder),
-        Err(STATUS_DIRECTORY_NOT_EMPTY)
-    );
+    assert_eq!(volume.remove(&folder), Err(STATUS_DIRECTORY_NOT_EMPTY));
     let state = server.state.lock().unwrap();
     assert_eq!(&state.pages[pages..], &[0]);
     assert!(state.trash.is_empty());
@@ -243,19 +317,13 @@ fn delete_preserves_a_changed_version_and_reassigns_colliding_names_after_succes
         .unwrap()
         .files
         .insert("disk:/untouched.txt".into(), Some(b"updated".to_vec()));
-    assert!(
-        volume
-            .remove(&mut volume.namespace.lock().unwrap(), &changed)
-            .is_err()
-    );
+    assert!(volume.remove(&changed).is_err());
     assert!(Arc::ptr_eq(
         &changed,
         &volume.lookup(Path::new("untouched.txt")).unwrap()
     ));
     let upper = volume.lookup(Path::new("A.txt")).unwrap();
-    volume
-        .remove(&mut volume.namespace.lock().unwrap(), &upper)
-        .unwrap();
+    volume.remove(&upper).unwrap();
     let lower = volume.lookup(Path::new("a.txt")).unwrap();
     assert_eq!(lower.entry.lock().unwrap().resource.path, "disk:/a.txt");
     assert!(matches!(
@@ -263,6 +331,139 @@ fn delete_preserves_a_changed_version_and_reassigns_colliding_names_after_succes
         Err(STATUS_OBJECT_NAME_NOT_FOUND)
     ));
     assert_eq!(server.state.lock().unwrap().trash.len(), 1);
+    Ok(())
+}
+
+fn during_remote_delete(
+    server: &Server,
+    remote: &'static str,
+    volume: &Volume,
+    node: &Node,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<OperationResult<()>> {
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    server.state.lock().unwrap().delete_gate = Some((remote, started, gate));
+    std::thread::scope(move |scope| {
+        let deletion = scope.spawn(|| volume.remove(node));
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        let checked = check();
+        release.send(())?;
+        let result = deletion.join().unwrap();
+        checked?;
+        Ok(result)
+    })
+}
+
+#[test]
+fn directory_delete_protects_its_subtree_and_allows_sibling_changes() -> Result<()> {
+    let server = Server::new();
+    server.state.lock().unwrap().files.extend([
+        ("disk:/parent".into(), None),
+        ("disk:/parent/target".into(), None),
+    ]);
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let parent = volume.lookup(Path::new("parent")).unwrap();
+    let target_name = U16CString::from_str(r"parent\target")?;
+    let target = volume.lookup(Path::new(r"parent\target")).unwrap();
+    let child_name = U16CString::from_str(r"parent\target\child")?;
+    let result = during_remote_delete(&server, "disk:/parent/target", &volume, &target, || {
+        assert!(matches!(
+            volume.open(&target_name, false, 0),
+            Err(STATUS_DELETE_PENDING)
+        ));
+        assert!(matches!(
+            volume.open(&child_name, true, 0),
+            Err(STATUS_DELETE_PENDING)
+        ));
+        assert_eq!(
+            volume.rename(&parent, &U16CString::from_str("moved")?, false),
+            Err(STATUS_DELETE_PENDING)
+        );
+        let (sibling, _) = volume
+            .open(&U16CString::from_str(r"parent\new")?, true, 0)
+            .unwrap();
+        assert_eq!(
+            volume.rename(&sibling, &target_name, true),
+            Err(STATUS_DELETE_PENDING)
+        );
+        let sibling_name = U16CString::from_str(r"parent\saved")?;
+        volume.rename(&sibling, &sibling_name, false).unwrap();
+        let (reopened, _) = volume.open(&sibling_name, false, 0).unwrap();
+        assert!(Arc::ptr_eq(&sibling, &reopened));
+        Ok(())
+    })?;
+    assert_eq!(result, Ok(()));
+    assert!(matches!(
+        volume.open(&target_name, false, 0),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
+    let (fresh, _) = volume.open(&target_name, true, 1).unwrap();
+    assert!(!Arc::ptr_eq(&fresh, &target));
+    Ok(())
+}
+
+#[test]
+fn directory_refresh_cannot_expose_another_alias_for_a_file_being_deleted() -> Result<()> {
+    let server = Server::new();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/a.txt".into(), Some(b"old".to_vec()));
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let file = volume.lookup(Path::new("a.txt")).unwrap();
+    let empty = volume.lookup(Path::new("empty.txt")).unwrap();
+    let result = during_remote_delete(&server, "disk:/a.txt", &volume, &file, || {
+        server.state.lock().unwrap().files.extend([
+            ("disk:/A.txt".into(), Some(b"other".to_vec())),
+            ("disk:/a.txt".into(), Some(b"updated".to_vec())),
+        ]);
+        // Переименование пустого файла запрашивает фоновое обновление этой папки.
+        volume
+            .rename(&empty, &U16CString::from_str("renamed.txt")?, false)
+            .unwrap();
+        let pages = server.state.lock().unwrap().pages.len();
+        volume.refresh_requested_directory();
+        assert_eq!(server.state.lock().unwrap().pages.len(), pages);
+        volume
+            .namespace
+            .lock()
+            .unwrap()
+            .listed
+            .get_mut("")
+            .unwrap()
+            .checked = Instant::now() - MAX_DIRECTORY_AGE;
+        assert!(matches!(
+            volume.directory(Path::new(""), false),
+            Err(STATUS_DELETE_PENDING)
+        ));
+        assert!(server.state.lock().unwrap().pages.len() > pages);
+        assert!(matches!(
+            volume.open(&U16CString::from_str("a.txt")?, false, 0),
+            Err(STATUS_DELETE_PENDING)
+        ));
+        assert!(matches!(
+            volume.open(&U16CString::from_str("a.txt~1")?, false, 0),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_DELETE_PENDING)
+        ));
+        Ok(())
+    })?;
+    assert!(result.is_err());
+    let other = volume.lookup(Path::new("A.txt")).unwrap();
+    let updated = volume.lookup(Path::new("a.txt~1")).unwrap();
+    assert_eq!(other.entry.lock().unwrap().resource.path, "disk:/A.txt");
+    assert_eq!(updated.entry.lock().unwrap().resource.path, "disk:/a.txt");
+    assert!(server.state.lock().unwrap().trash.is_empty());
+    volume.remove(&updated).unwrap();
+    assert_eq!(server.state.lock().unwrap().trash[0].0, "disk:/a.txt");
+    assert!(matches!(
+        volume.lookup(Path::new("a.txt~1")),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
+    ));
     Ok(())
 }
 

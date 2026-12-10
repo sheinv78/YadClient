@@ -304,7 +304,7 @@ fn run_volume(
     let volume = crate::volume::Volume::new(disk, &user.uid, user.drive_label(), &storage)?;
     volume.serve(
         settings.letter,
-        || stop.wait(1),
+        |seconds| stop.wait(seconds),
         || {
             Settings::update(provider, |saved| {
                 saved.previous = None;

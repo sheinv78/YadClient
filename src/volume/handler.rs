@@ -31,7 +31,11 @@ impl Volume {
             } else {
                 time(&e.resource.created)
             };
-            (created, modified, meta.len())
+            let size = match &p.copied {
+                Some(file) => file.length().map_err(status)? as u64,
+                None => meta.len(),
+            };
+            (created, modified, size)
         } else {
             (
                 time(&e.resource.created),
@@ -72,22 +76,98 @@ impl Volume {
         })
     }
 
-    pub(super) fn remove(&self, ns: &mut Namespace, node: &Node) -> OperationResult<()> {
-        let _contents = node.contents.lock().unwrap();
-        let mut e = node.entry.lock().unwrap();
-        if e.deleted {
-            return Ok(());
+    pub(super) fn remove(&self, node: &Node) -> OperationResult<()> {
+        let (index, children, parent, parent_checked) = loop {
+            let mut ns = self.namespace.lock().unwrap();
+            let Ok(mut entry) = node.entry.try_lock() else {
+                drop(ns);
+                drop(node.entry.lock().unwrap());
+                continue;
+            };
+            if entry.deleted {
+                return Ok(());
+            }
+            if entry.key.as_os_str().is_empty() {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            let index = key(&entry.key);
+            ns.ensure_mutable(&index)?;
+            if !ns.nodes.get(&index).is_some_and(|n| Arc::ptr_eq(n, node)) {
+                return Err(STATUS_FILE_INVALID);
+            }
+            let children = if entry.is_dir() {
+                let prefix = format!("{index}\\");
+                ns.nodes
+                    .range(prefix.clone()..)
+                    .take_while(|(path, _)| path.starts_with(&prefix))
+                    .map(|(_, node)| node.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            entry.deleting = true;
+            ns.deleting.insert(index.clone());
+            let parent = key(entry.key.parent().unwrap());
+            let parent_checked = ns.listed.get(&parent).map(|listing| listing.checked);
+            break (index, children, parent, parent_checked);
+        };
+
+        // Начатая ранее публикация могла изменить версию или создать конфликтную копию.
+        let contents = node.contents.lock().unwrap();
+        let mut state = node.entry.lock().unwrap().clone();
+        let known_parent =
+            state.is_dir() || state.pending.is_none() || state.naming_until.is_some();
+        let result = if children.iter().any(|node| {
+            let child = node.entry.lock().unwrap();
+            child.pending.is_some() || child.committing || child.handles != 0
+        }) {
+            Err(STATUS_DIRECTORY_NOT_EMPTY)
+        } else {
+            self.remove_reserved(&mut state)
+        };
+        drop(contents);
+
+        let mut ns = self.namespace.lock().unwrap();
+        let mut entry = node.entry.lock().unwrap();
+        entry.deleting = false;
+        ns.deleting.remove(&index);
+        if ns.nodes.get(&index).is_some_and(|n| Arc::ptr_eq(n, node)) {
+            // Число дескрипторов и состояние фоновой публикации могли измениться.
+            entry.resource = state.resource;
+            entry.content_generation = state.content_generation;
+            entry.pending = state.pending;
+            entry.naming_until = state.naming_until;
+            entry.restored = state.restored;
+            entry.deleted = state.deleted;
+            if entry.deleted {
+                ns.nodes.remove(&index);
+            }
+            if entry.is_dir() && (entry.deleted || result.is_err()) {
+                ns.invalidate_tree(&index);
+            }
+            // Обновление списка могло назначить освобождаемое имя другому объекту.
+            if result.is_ok()
+                && known_parent
+                && ns.listed.get(&parent).map(|listing| listing.checked) == parent_checked
+            {
+                ns.children_changed(&parent);
+            } else {
+                ns.invalidate(&parent);
+            }
         }
-        if e.key.as_os_str().is_empty() {
-            return Err(STATUS_ACCESS_DENIED);
+        result
+    }
+
+    fn remove_reserved(&self, e: &mut Entry) -> OperationResult<()> {
+        if e.deleted {
+            return Err(STATUS_FILE_INVALID);
         }
         e.verify_restored(self.disk.as_ref())?;
+        e.finish_copy(self)?;
         let local_directory = e.is_dir() && e.pending.is_some() && e.naming_until.is_some();
         if e.is_dir() && e.pending.is_some() && !local_directory {
             e.publish(self).map_err(status)?;
             if e.deleted {
-                ns.nodes.remove(&key(&e.key));
-                ns.invalidate(&key(e.key.parent().unwrap()));
                 return Err(STATUS_FILE_INVALID);
             }
         }
@@ -106,20 +186,8 @@ impl Volume {
         if let Some(p) = &e.pending {
             p.retire(&self.spool).map_err(status)?;
         }
-        let listing_known = e.pending.is_none() || e.naming_until.is_some();
         e.deleted = true;
         e.pending = None;
-        ns.nodes.remove(&key(&e.key));
-        let parent = key(e.key.parent().unwrap());
-        if listing_known {
-            ns.children_changed(&parent);
-        } else {
-            // An unconfirmed upload may already have reached the server.
-            ns.invalidate(&parent);
-        }
-        if e.is_dir() {
-            ns.invalidate_tree(&key(&e.key));
-        }
         Ok(())
     }
 }
@@ -206,7 +274,13 @@ impl Volume {
         if offset < 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let e = node.entry.lock().unwrap();
+        let mut e = node.entry.lock().unwrap();
+        if e.has_copy() {
+            drop(e);
+            let _contents = node.contents.lock().unwrap();
+            e = node.entry.lock().unwrap();
+            e.finish_copy(self)?;
+        }
         let length = e.length(&self.spool).map_err(status)?;
         let count = (length.saturating_sub(offset as u64)).min(out.len() as u64) as usize;
         if count == 0 {
@@ -263,7 +337,7 @@ impl Volume {
     ) -> OperationResult<u32> {
         let _contents = node.contents.lock().unwrap();
         let mut e = node.entry.lock().unwrap();
-        if e.deleted {
+        if e.deleted || e.deleting {
             return Err(STATUS_DELETE_PENDING);
         }
         if e.is_dir() {
@@ -290,7 +364,7 @@ impl Volume {
     pub(super) fn resize(&self, node: &Node, size: u64, allocation: bool) -> OperationResult<()> {
         let _contents = node.contents.lock().unwrap();
         let mut e = node.entry.lock().unwrap();
-        if e.deleted {
+        if e.deleted || e.deleting {
             return Err(STATUS_DELETE_PENDING);
         }
         if e.is_dir() {
@@ -338,6 +412,8 @@ impl Volume {
     fn rename_unpublished(&self, node: &Node, dest: &Path, leaf: &str) -> OperationResult<bool> {
         let mut ns = self.namespace.lock().unwrap();
         let mut e = node.entry.lock().unwrap();
+        ns.ensure_mutable(&key(&e.key))?;
+        ns.ensure_mutable(&key(dest))?;
         if e.deleted {
             return Err(STATUS_DELETE_PENDING);
         }
@@ -380,7 +456,7 @@ impl Volume {
         let dest = path(dest)?;
         let unpublished = {
             let mut e = node.entry.lock().unwrap();
-            if e.deleted {
+            if e.deleted || e.deleting {
                 return Err(STATUS_DELETE_PENDING);
             }
             if e.key == dest && !dest.as_os_str().is_empty() {
@@ -402,6 +478,7 @@ impl Volume {
             return Ok(());
         }
         let mut ns = self.writable_parent(&dest)?;
+        ns.ensure_mutable(&key(&node.entry.lock().unwrap().key))?;
         let parent = ns.lookup(dest.parent().ok_or(STATUS_ACCESS_DENIED)?)?;
         let target = {
             let mut parent = parent.entry.lock().unwrap();

@@ -293,9 +293,9 @@ fn with_drive(
         let worker = scope.spawn(move || {
             volume.serve(
                 letter,
-                || {
+                |seconds| {
                     !matches!(
-                        stop.recv_timeout(Duration::from_millis(100)),
+                        stop.recv_timeout(Duration::from_millis(100 * u64::from(seconds))),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     )
                 },

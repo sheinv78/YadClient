@@ -10,6 +10,12 @@ use std::thread::{self, JoinHandle};
 pub const FILE: &str = "disk:/Архив/Ёж & 100%+.bin";
 pub const LEAF: &str = "Ёж & 100%+.bin";
 
+type RequestGate = (
+    &'static str,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 pub struct State {
     pub account: String,
     pub files: BTreeMap<String, Option<Vec<u8>>>,
@@ -17,6 +23,7 @@ pub struct State {
     pub omit_revision: bool,
     pub revision_checks: usize,
     pub downloads: usize,
+    pub uploaded_bytes: usize,
     pub bytes_requested: usize,
     pub requests: usize,
     pub pages: Vec<usize>,
@@ -25,11 +32,8 @@ pub struct State {
     pub listing_links: bool,
     pub expired_links: bool,
     pub fail_listing: bool,
-    pub listing_gate: Option<(
-        &'static str,
-        std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
+    pub listing_gate: Option<RequestGate>,
+    pub delete_gate: Option<RequestGate>,
     pub upload_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
     pub async_writes: bool,
@@ -70,6 +74,7 @@ impl Server {
             omit_revision: false,
             revision_checks: 0,
             downloads: 0,
+            uploaded_bytes: 0,
             bytes_requested: 0,
             requests: 0,
             pages: Vec::new(),
@@ -79,6 +84,7 @@ impl Server {
             expired_links: false,
             fail_listing: false,
             listing_gate: None,
+            delete_gate: None,
             upload_gate: None,
             fail_move: false,
             async_writes: false,
@@ -116,6 +122,29 @@ impl Server {
                 ];
                 reader.read_exact(&mut body).unwrap();
                 let mut state = shared.lock().unwrap();
+                if method == "DELETE"
+                    && url.path() == "/v1/disk/resources"
+                    && state.delete_gate.as_ref().is_some_and(|(path, _, _)| {
+                        url.query_pairs()
+                            .any(|(key, value)| key == "path" && value == *path)
+                    })
+                    && let Some((_, started, release)) = state.delete_gate.take()
+                {
+                    let shared = shared.clone();
+                    thread::spawn(move || {
+                        let _ = started.send(());
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(8));
+                        respond(
+                            &mut stream,
+                            "DELETE",
+                            &url,
+                            &headers,
+                            body,
+                            &mut shared.lock().unwrap(),
+                        );
+                    });
+                    continue;
+                }
                 respond(&mut stream, method, &url, &headers, body, &mut state);
             }
         });
@@ -146,7 +175,9 @@ impl Drop for Server {
 
 fn resource(path: &str, data: Option<&Vec<u8>>, revision: u64) -> Value {
     json!({"name": path.rsplit('/').next().unwrap(), "path":path, "type": if data.is_some() {"file"} else {"dir"},
-        "size":data.map(Vec::len), "md5":data.map(|d| crate::journal::copy_digest(&d[..], io::sink()).unwrap()), "revision":revision, "created":"2025-01-02T03:04:05Z","modified":"2025-01-02T06:04:05+03:00"})
+        "size":data.map(Vec::len), "md5":data.map(|d| crate::journal::copy_digest(&d[..], io::sink()).unwrap()),
+        "sha256":data.map(|d| crate::sha256(d).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        "revision":revision, "created":"2025-01-02T03:04:05Z","modified":"2025-01-02T06:04:05+03:00"})
 }
 
 pub fn send(socket: &mut TcpStream, status: &str, extra: &str, bytes: &[u8]) {
@@ -196,6 +227,7 @@ fn respond(
         if state.files.contains_key(path) {
             return send(stream, "409 Conflict", "", b"");
         }
+        state.uploaded_bytes += body.len();
         state.files.insert(path.into(), Some(body));
         state.revision += 1;
         if state.async_writes {
@@ -266,8 +298,12 @@ fn respond(
             }
             reply
         }
-        "/v1/disk/resources/move" => {
+        "/v1/disk/resources/move" | "/v1/disk/resources/copy" => {
             assert_eq!(method, "POST");
+            let copy = url.path().ends_with("/copy");
+            if copy {
+                assert_eq!(pairs["overwrite"], "false");
+            }
             let replace = pairs["overwrite"] == "true";
             if replace {
                 assert!(
@@ -292,7 +328,11 @@ fn respond(
                 .cloned()
                 .collect();
             for key in keys {
-                let data = state.files.remove(&key).unwrap();
+                let data = if copy {
+                    state.files[&key].clone()
+                } else {
+                    state.files.remove(&key).unwrap()
+                };
                 state
                     .files
                     .insert(format!("{path}{}", &key[from.len()..]), data);
@@ -382,6 +422,9 @@ fn respond(
                 .listing_gate
                 .as_ref()
                 .is_some_and(|(target, _, _)| *target == path)
+                && pairs["fields"]
+                    .split(',')
+                    .any(|field| field == "_embedded.items.path")
                 && let Some((_, started, release)) = state.listing_gate.take()
             {
                 delayed_json(stream, started, release, page);

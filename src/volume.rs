@@ -3,6 +3,7 @@ mod handler;
 mod library;
 mod listings;
 mod native;
+mod offload;
 mod spool;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,7 @@ type OperationResult<T> = std::result::Result<T, i32>;
 use crate::provider::CloudStorage;
 use spool::{Pending, Published};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -65,6 +66,7 @@ const SPACE_TTL: Duration = Duration::from_secs(30);
 // Explorer closes the new item before it opens the inline name editor.
 const NEW_ITEM_NAMING_TIME: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 struct Entry {
     key: PathBuf,
     resource: Resource,
@@ -75,6 +77,7 @@ struct Entry {
     // Present only while this mount knows the initial upload has never been attempted.
     naming_until: Option<Instant>,
     deleted: bool,
+    deleting: bool,
     restored: bool,
     committing: bool,
 }
@@ -116,6 +119,7 @@ fn make_resource(path: String, kind: Kind) -> Resource {
         md5: None,
         etag: None,
         mail_content_hash: None,
+        sha256: None,
     }
 }
 
@@ -141,6 +145,7 @@ impl Entry {
             pending: None,
             naming_until: None,
             deleted: false,
+            deleting: false,
             restored: false,
             committing: false,
         }
@@ -174,6 +179,7 @@ impl Entry {
     }
 
     fn stage(&mut self, volume: &Volume, preserve: bool) -> OperationResult<File> {
+        self.finish_copy(volume)?;
         if self.pending.is_none() {
             self.pending = Some(
                 Pending::create(
@@ -194,7 +200,10 @@ impl Entry {
     }
     fn length(&self, spool: &Path) -> Result<u64> {
         match &self.pending {
-            Some(p) => Ok(p.file(spool)?.metadata()?.len()),
+            Some(p) => match &p.copied {
+                Some(r) => Ok(r.length()? as u64),
+                None => Ok(p.file(spool)?.metadata()?.len()),
+            },
             None => Ok(self.resource.length()? as u64),
         }
     }
@@ -225,6 +234,7 @@ impl Entry {
 
 struct Namespace {
     nodes: Table,
+    deleting: HashSet<String>,
     listed: HashMap<String, Listing>,
     loading: HashMap<String, Arc<()>>,
     failures: HashMap<String, (Instant, i32)>,
@@ -232,6 +242,61 @@ struct Namespace {
 }
 
 impl Namespace {
+    fn ensure_available(&self, index: &str) -> OperationResult<()> {
+        if self
+            .deleting
+            .iter()
+            .any(|removed| Path::new(index).starts_with(removed))
+        {
+            return Err(STATUS_DELETE_PENDING);
+        }
+        Ok(())
+    }
+
+    fn ensure_mutable(&self, index: &str) -> OperationResult<()> {
+        self.ensure_available(index)?;
+        if self
+            .deleting
+            .iter()
+            .any(|removed| Path::new(removed).starts_with(index))
+        {
+            return Err(STATUS_DELETE_PENDING);
+        }
+        Ok(())
+    }
+
+    fn check_listing(&self, index: &str, items: &[(String, Resource)]) -> OperationResult<()> {
+        self.ensure_available(index)?;
+        let parent = Path::new(index);
+        for removed in &self.deleting {
+            let Some(child) = Path::new(removed)
+                .ancestors()
+                .find(|p| p.parent() == Some(parent))
+            else {
+                continue;
+            };
+            // При совпадении имён без учёта регистра новый список может дать объекту другой путь Windows.
+            let child_key = child.to_str().unwrap();
+            let node = self.nodes.get(child_key).ok_or(STATUS_DELETE_PENDING)?;
+            let entry = node.entry.lock().unwrap();
+            let leaf = child.file_name().unwrap().to_str().unwrap();
+            let mut found = false;
+            for (name, resource) in items {
+                let same_name = name.to_uppercase() == leaf;
+                let same_resource = resource.path == entry.resource.path;
+                if same_name != same_resource || (same_name && resource.kind != entry.resource.kind)
+                {
+                    return Err(STATUS_DELETE_PENDING);
+                }
+                found |= same_name;
+            }
+            if !found && child_key != removed {
+                return Err(STATUS_DELETE_PENDING);
+            }
+        }
+        Ok(())
+    }
+
     fn has_descendants(&self, index: &str) -> bool {
         self.nodes
             .keys()
@@ -239,8 +304,10 @@ impl Namespace {
     }
 
     fn lookup(&self, path: &Path) -> OperationResult<Node> {
+        let index = key(path);
+        self.ensure_available(&index)?;
         self.nodes
-            .get(&key(path))
+            .get(&index)
             .filter(|n| !n.entry.lock().unwrap().deleted)
             .cloned()
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
@@ -310,6 +377,7 @@ pub(crate) struct Volume {
     namespace: Mutex<Namespace>,
     directory_ready: Condvar,
     open_files: Mutex<HashMap<usize, Box<OpenFile>>>,
+    copy_tokens: Mutex<offload::Tokens>,
 }
 
 impl Volume {
@@ -329,7 +397,9 @@ impl Volume {
         let mut nodes = Table::new();
         let root = Entry::new(PathBuf::new(), make_resource(ROOT.to_owned(), Kind::Dir));
         nodes.insert(String::new(), root.into_node());
-        for pending in Pending::load(&spool)? {
+        let disk = disk.into();
+        for mut pending in Pending::load(&spool)? {
+            pending.recover_copy(&spool, disk.as_ref())?;
             let mut entry = Entry::new(pending.key.clone(), pending.original.clone());
             entry.pending = Some(pending);
             if nodes.insert(key(&entry.key), entry.into_node()).is_some() {
@@ -337,7 +407,7 @@ impl Volume {
             }
         }
         Ok(Self {
-            disk: disk.into(),
+            disk,
             spool,
             reads: cache::ReadCache::new(storage),
             recall_updates: Mutex::default(),
@@ -345,9 +415,11 @@ impl Volume {
             serial: hash(account) as u32,
             label: U16CString::from_str(label)?,
             open_files: Mutex::new(HashMap::new()),
+            copy_tokens: Mutex::default(),
             directory_ready: Condvar::new(),
             namespace: Mutex::new(Namespace {
                 nodes,
+                deleting: HashSet::new(),
                 listed: HashMap::new(),
                 loading: HashMap::new(),
                 failures: HashMap::new(),
@@ -376,6 +448,7 @@ impl Volume {
     fn writable_parent(&self, path: &Path) -> OperationResult<MutexGuard<'_, Namespace>> {
         loop {
             let mut ns = self.parent_directory(path, false)?;
+            ns.ensure_mutable(&key(path))?;
             let Some(parent) = path.parent() else {
                 return Ok(ns);
             };
@@ -410,6 +483,7 @@ impl Volume {
         let index = key(path);
         loop {
             let mut ns = self.namespace.lock().unwrap();
+            ns.ensure_available(&index)?;
             if ns.nodes.get(&index).is_some_and(|node| {
                 let e = node.entry.lock().unwrap();
                 !e.deleted && e.is_dir() && e.pending.is_some()
@@ -421,6 +495,7 @@ impl Volume {
             }
             drop(ns);
             let mut ns = self.parent_directory(path, browsing)?;
+            ns.ensure_available(&index)?;
             if ns.cached(&index, browsing) {
                 return Ok(ns);
             }
@@ -441,7 +516,7 @@ impl Volume {
             let (base, remote) = (dir.key.clone(), dir.resource.path.clone());
             drop(dir);
             if browsing && let Some(resources) = ns.snapshots.get(&index, &remote) {
-                Self::apply_listing(&mut ns, index, &base, resources, true);
+                Self::apply_listing(&mut ns, index, &base, resources, true)?;
                 return Ok(ns);
             }
             let ticket = Arc::new(());
@@ -463,7 +538,7 @@ impl Volume {
             match response {
                 Ok(resources) => {
                     ns.snapshots.remember(&index, &remote, &resources);
-                    Self::apply_listing(&mut ns, index, &base, resources, false);
+                    Self::apply_listing(&mut ns, index, &base, resources, false)?;
                 }
                 Err(error) => {
                     let Some(previous) = ns.listed.get_mut(&index) else {
@@ -487,15 +562,25 @@ impl Volume {
         base: &Path,
         resources: Vec<Resource>,
         restored: bool,
-    ) -> bool {
+    ) -> OperationResult<bool> {
         let mut children = std::collections::HashSet::new();
         let mut removed_dirs = Vec::new();
         let mut changed = false;
         let (named, mut has_name_collisions) = names::named_resources(resources);
+        if let Err(status) = ns.check_listing(&index, &named) {
+            ns.snapshots.invalidate(|cached| cached == index);
+            if let Some(listing) = ns.listed.get_mut(&index) {
+                listing.refresh_requested = true;
+            }
+            return Err(status);
+        }
         for (name, resource) in named {
             let child = base.join(name);
             let k = key(&child);
             has_name_collisions |= !children.insert(k.clone());
+            if ns.ensure_mutable(&k).is_err() {
+                continue;
+            }
             let node = ns.nodes.entry(k).or_insert_with(|| {
                 changed = true;
                 let mut entry = Entry::new(child.clone(), resource.clone());
@@ -521,7 +606,13 @@ impl Volume {
             }
         }
         ns.nodes.retain(|k, node| {
-            if Path::new(k).parent() != Some(Path::new(&index)) || children.contains(k) {
+            if Path::new(k).parent() != Some(Path::new(&index))
+                || children.contains(k)
+                || ns
+                    .deleting
+                    .iter()
+                    .any(|removed| Path::new(removed).starts_with(k))
+            {
                 return true;
             }
             let entry = node.entry.lock().unwrap();
@@ -554,16 +645,22 @@ impl Volume {
                 restored,
             },
         );
-        changed
+        Ok(changed)
     }
 
     fn refresh_requested_directory(&self) -> Option<PathBuf> {
         let request = {
             let mut ns = self.namespace.lock().unwrap();
-            let (index, listing) = ns
-                .listed
-                .iter_mut()
-                .find(|(_, listing)| listing.refresh_requested)?;
+            let Namespace {
+                listed, deleting, ..
+            } = &mut *ns;
+            let (index, listing) = listed.iter_mut().find(|(index, listing)| {
+                listing.refresh_requested
+                    && !deleting.iter().any(|removed| {
+                        Path::new(removed).starts_with(index.as_str())
+                            || Path::new(index.as_str()).starts_with(removed)
+                    })
+            })?;
             listing.refresh_requested = false;
             let (index, checked, generation) = (index.clone(), listing.checked, listing.generation);
             let node = ns.nodes.get(&index)?;
@@ -586,7 +683,7 @@ impl Volume {
         {
             if let Ok(resources) = resources {
                 ns.snapshots.remember(&index, &remote, &resources);
-                if Self::apply_listing(&mut ns, index, &base, resources, false) {
+                if Self::apply_listing(&mut ns, index, &base, resources, false) == Ok(true) {
                     return Some(base);
                 }
             } else {
@@ -647,11 +744,20 @@ impl Volume {
     }
 
     fn upload_closed(&self, node: &Node, draining: bool) -> Result<()> {
-        let contents = node.contents.lock().unwrap();
+        let contents = if draining {
+            node.contents.lock().unwrap()
+        } else {
+            match node.contents.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                Err(error) => return Err(error.to_string().into()),
+            }
+        };
         let pending = {
             let mut e = node.entry.lock().unwrap();
             if (e.handles != 0 && !e.is_dir())
                 || e.deleted
+                || e.deleting
                 || (!draining && e.naming_until.is_some_and(|t| Instant::now() < t))
             {
                 return Ok(());
@@ -672,7 +778,7 @@ impl Volume {
             e.committing = true;
             (key(e.key.parent().unwrap()), e.deleted)
         };
-        // Rename and delete take the namespace first, then the contents lock.
+        // Переименование захватывает сначала пространство имён, затем содержимое.
         drop(contents);
         let mut ns = self.namespace.lock().unwrap();
         // A refresh may have seen the provider's temporary upload name before
@@ -697,7 +803,12 @@ impl Volume {
         Ok(())
     }
 
+    #[cfg(test)]
     fn retry(&self, draining: bool) -> Result<Progress> {
+        self.retry_until(draining, || false)
+    }
+
+    fn retry_until(&self, draining: bool, mut stopped: impl FnMut() -> bool) -> Result<Progress> {
         let nodes: Vec<_> = self
             .namespace
             .lock()
@@ -715,6 +826,9 @@ impl Volume {
                 }
                 e.handles == 0 || e.is_dir()
             };
+            if queued && stopped() {
+                return Ok(Progress::Syncing);
+            }
             if queued && let Err(error) = self.upload_closed(&node, draining) {
                 result = Err(error);
             } else if result.is_ok() && node.entry.lock().unwrap().pending.is_some() {
@@ -742,7 +856,7 @@ impl Volume {
     pub(crate) fn serve(
         &self,
         letter: char,
-        mut stop: impl FnMut() -> bool,
+        mut stop: impl FnMut(u32) -> bool,
         ready: impl FnOnce() -> Result<()>,
         mut report: impl FnMut(Progress),
     ) -> Result<()> {
@@ -760,15 +874,15 @@ impl Volume {
             let mut last = None;
             let mut last_cache_save = Instant::now();
             let mut warm_root = true;
-            loop {
+            while !stop(0) {
                 let state = self
-                    .retry(false)
+                    .retry_until(false, || stop(0))
                     .unwrap_or_else(|error| Progress::Retrying(error.to_string()));
                 if last.as_ref() != Some(&state) {
                     report(state.clone());
                     last = Some(state);
                 }
-                if stop() {
+                if stop(1) {
                     break;
                 }
                 if last_cache_save.elapsed() >= DIRECTORY_REFRESH {
@@ -802,7 +916,15 @@ impl Volume {
         for (_, node) in self.open_files.lock().unwrap().drain() {
             node.entry.lock().unwrap().handles -= 1;
         }
-        let result = result.and_then(|_| self.retry(true).map(|_| ()));
+        // При остановке сохраняем локальные записи. Следующее подключение продолжит отправку.
+        let result = result.and_then(|_| {
+            for node in self.namespace.lock().unwrap().nodes.values() {
+                if let Some(pending) = &node.entry.lock().unwrap().pending {
+                    pending.file(&self.spool)?.sync_all()?;
+                }
+            }
+            Ok(())
+        });
         self.save_listings();
         result
     }

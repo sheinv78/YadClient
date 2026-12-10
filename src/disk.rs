@@ -14,7 +14,7 @@ use std::time::Duration;
 const API: &str = "https://cloud-api.yandex.net/v1/disk";
 const PAGE_SIZE: usize = 200;
 
-const RESOURCE_FIELDS: &str = "type,name,path,size,created,modified,revision,md5";
+const RESOURCE_FIELDS: &str = "type,name,path,size,created,modified,revision,md5,sha256";
 pub(crate) use crate::provider::{Identity, Kind, ROOT, Resource, User};
 
 pub(crate) static MODULE: crate::provider::CloudModule = crate::provider::CloudModule {
@@ -330,6 +330,13 @@ fn listed_download_link_reads_the_expected_photo_version() -> Result<()> {
 }
 
 impl CloudStorage for Disk {
+    fn copy_new(&self, from: &Resource, to: &str) -> Result<()> {
+        self.finish(self.request(
+            Method::POST,
+            "/resources/copy",
+            &[("from", &from.path), ("path", to), ("overwrite", "false")],
+        )?)
+    }
     fn provider(&self) -> crate::Provider {
         crate::Provider::Yandex
     }
@@ -637,6 +644,7 @@ fn new_empty_upload_is_direct_and_recovers_legacy_staging_and_conflicts() -> Res
         md5: None,
         etag: None,
         mail_content_hash: None,
+        sha256: None,
     };
     server.state.lock().unwrap().fail_move = true;
     let saved = disk.publish(&op, &original, &payload)?;

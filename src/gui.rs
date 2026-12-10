@@ -908,9 +908,39 @@ fn stop_profile_at(expected: &std::path::Path, provider: Provider) -> Result<boo
         if actual != expected {
             return Ok(false);
         }
-        post_action(window, EXIT);
-        if unsafe { WaitForSingleObject(process.as_raw_handle(), 90000) } != WAIT_OBJECT_0 {
-            return Err("The desktop client is still closing".into());
+        if unsafe { PostMessageW(window, ACTION, EXIT as usize, 0) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let queue_size = || -> Option<usize> {
+            let mut total = 0;
+            for provider in Provider::ALL {
+                if let Some(user) = Settings::load_for(provider).ok()?.drive_label {
+                    total +=
+                        crate::volume::pending_count(&provider.directory().ok()?, &user.account)
+                            .ok()?;
+                }
+            }
+            Some(total)
+        };
+        // Старые версии перед выходом отправляют всю очередь. Пока она уменьшается,
+        // даём клиенту закончить, сохраняя тайм-аут для действительно зависшего процесса.
+        let mut remaining = queue_size();
+        let mut last_progress = std::time::Instant::now();
+        loop {
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), 2000) } {
+                WAIT_OBJECT_0 => break,
+                WAIT_TIMEOUT => {}
+                _ => return Err(io::Error::last_os_error().into()),
+            }
+            if let Some(count) = queue_size()
+                && remaining.is_none_or(|old| count < old)
+            {
+                remaining = Some(count);
+                last_progress = std::time::Instant::now();
+            }
+            if last_progress.elapsed() >= Duration::from_secs(90) {
+                return Err("The desktop client is still closing".into());
+            }
         }
         return Ok(true);
     } else if instance.console_running()? {
