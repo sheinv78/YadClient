@@ -190,6 +190,39 @@ fn first_child_needs_an_owned_parent_and_cancelling_a_new_folder_is_local() -> R
 }
 
 #[test]
+fn directory_cleanup_checks_a_single_page_and_preserves_new_remote_children() -> Result<()> {
+    let server = Server::new();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert("disk:/album".into(), None);
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let folder = volume.lookup(Path::new("album")).unwrap();
+    volume.can_delete(&folder).unwrap();
+    let pages = {
+        let mut state = server.state.lock().unwrap();
+        for index in 0..8 {
+            state
+                .files
+                .insert(format!("disk:/album/{index}.txt"), Some(Vec::new()));
+        }
+        state.pages.len()
+    };
+    assert_eq!(
+        volume.remove(&mut volume.namespace.lock().unwrap(), &folder),
+        Err(STATUS_DIRECTORY_NOT_EMPTY)
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(&state.pages[pages..], &[0]);
+    assert!(state.trash.is_empty());
+    assert!(!folder.entry.lock().unwrap().deleted);
+    Ok(())
+}
+
+#[test]
 fn delete_preserves_a_changed_version_and_reassigns_colliding_names_after_success() -> Result<()> {
     let server = Server::new();
     {

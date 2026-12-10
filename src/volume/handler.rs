@@ -92,10 +92,11 @@ impl Volume {
             }
         }
         let remote = &e.resource;
-        if e.is_dir() && !local_directory {
-            if !self.disk.list(&remote.path).map_err(status)?.is_empty() {
-                return Err(STATUS_DIRECTORY_NOT_EMPTY);
-            }
+        if e.is_dir()
+            && !local_directory
+            && !self.disk.directory_is_empty(&remote.path).map_err(status)?
+        {
+            return Err(STATUS_DIRECTORY_NOT_EMPTY);
         }
         let remote_exists =
             e.is_dir() || remote.versioned() || !remote.modified.is_empty() || e.pending.is_none();
@@ -321,10 +322,13 @@ impl Volume {
             return Err(STATUS_ACCESS_DENIED);
         }
         let ns = self.directory(&parent, false)?;
+        let prefix = format!("{}\\", key(&parent));
         if ns
             .nodes
-            .values()
-            .any(|v| v.entry.lock().unwrap().key.parent() == Some(&parent))
+            .range(prefix.clone()..)
+            .map(|(index, _)| index)
+            .take_while(|index| index.starts_with(&prefix))
+            .any(|index| !index[prefix.len()..].contains('\\'))
         {
             Err(STATUS_DIRECTORY_NOT_EMPTY)
         } else {

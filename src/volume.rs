@@ -58,7 +58,7 @@ struct FileNode {
     // remain accessible while the provider confirms the write.
     contents: Mutex<()>,
 }
-type Table = HashMap<String, Node>;
+type Table = std::collections::BTreeMap<String, Node>;
 const DIRECTORY_REFRESH: Duration = Duration::from_secs(5);
 const MAX_DIRECTORY_AGE: Duration = Duration::from_secs(60);
 const SPACE_TTL: Duration = Duration::from_secs(30);

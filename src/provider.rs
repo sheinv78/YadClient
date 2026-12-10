@@ -74,6 +74,9 @@ pub(crate) trait CloudStorage: Send + Sync {
     fn user(&self) -> Result<User>;
     fn space(&self) -> Result<(u64, u64)>;
     fn list(&self, parent: &str) -> Result<Vec<Resource>>;
+    fn directory_is_empty(&self, path: &str) -> Result<bool> {
+        Ok(self.list(path)?.is_empty())
+    }
     fn resource(&self, path: &str) -> Result<Option<Resource>>;
     fn mkdir(&self, path: &str) -> Result<()>;
     fn rename_entry(&self, from: &Resource, to: &str, replaced: Option<&Resource>) -> Result<()>;

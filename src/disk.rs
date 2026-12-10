@@ -90,6 +90,13 @@ struct Link {
     operation_id: Option<String>,
 }
 
+fn operation_poll_delays() -> impl Iterator<Item = Duration> {
+    [0, 100, 250, 500]
+        .into_iter()
+        .chain(std::iter::repeat_n(1000, 119))
+        .map(Duration::from_millis)
+}
+
 impl Disk {
     pub fn new(token: &str) -> Result<Self> {
         Self::connect(API, token)
@@ -182,7 +189,8 @@ impl Disk {
         struct Operation {
             status: String,
         }
-        for _ in 0..120 {
+        for delay in operation_poll_delays() {
+            std::thread::sleep(delay);
             let response = self
                 .api
                 .get(link.clone())
@@ -197,7 +205,7 @@ impl Disk {
                 .as_str()
             {
                 "success" => return Ok(()),
-                "in-progress" => std::thread::sleep(Duration::from_secs(1)),
+                "in-progress" => continue,
                 _ => return Err("Asynchronous Disk operation failed".into()),
             }
         }
@@ -437,6 +445,35 @@ impl CloudStorage for Disk {
         }
     }
 
+    fn directory_is_empty(&self, path: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Directory {
+            path: String,
+            #[serde(rename = "type")]
+            kind: Kind,
+            #[serde(rename = "_embedded")]
+            children: FirstPage,
+        }
+        #[derive(Deserialize)]
+        struct FirstPage {
+            total: usize,
+            items: Vec<serde::de::IgnoredAny>,
+        }
+        let directory: Directory = self.get(
+            "/resources",
+            &[
+                ("path", path),
+                ("limit", "1"),
+                ("offset", "0"),
+                ("fields", "path,type,_embedded.total,_embedded.items.name"),
+            ],
+        )?;
+        if directory.path != path || directory.kind != Kind::Dir {
+            return Err("Unexpected directory in emptiness check".into());
+        }
+        Ok(directory.children.total == 0 && directory.children.items.is_empty())
+    }
+
     fn open_range(
         &self,
         identity: &Identity,
@@ -543,6 +580,30 @@ impl CloudStorage for Disk {
         }
         crate::catalog::publish(self, op, payload)
     }
+}
+
+#[test]
+#[cfg(test)]
+fn async_delete_retries_quickly_and_waits_for_confirmation() -> Result<()> {
+    let delays: Vec<_> = operation_poll_delays().take(7).collect();
+    assert_eq!(
+        delays,
+        [0, 100, 250, 500, 1000, 1000, 1000].map(Duration::from_millis)
+    );
+
+    let server = crate::tests::fixture::Server::new();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.async_writes = true;
+        state.pending_operation_polls = 1;
+    }
+    server
+        .disk()
+        .trash("disk:/empty.txt", Some("d41d8cd98f00b204e9800998ecf8427e"))?;
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.requests, 3);
+    assert_eq!(state.completed_operations, 1);
+    Ok(())
 }
 
 #[test]

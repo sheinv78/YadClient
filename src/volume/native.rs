@@ -265,64 +265,104 @@ extern "C" fn yad_find_entry(
         Ok(())
     })
 }
+fn directory_page(
+    ns: &Namespace,
+    parent: &Path,
+    directory: &Node,
+    prefix: &str,
+    after: &str,
+    limit: usize,
+) -> OperationResult<Vec<(String, Node)>> {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let mut entries = Vec::new();
+    let mut range = ns
+        .nodes
+        .range((Excluded(format!("{prefix}{after}")), Unbounded));
+    while entries.len() < limit {
+        let Some((index, child)) = range.next() else {
+            break;
+        };
+        let Some(name) = index.strip_prefix(prefix) else {
+            break;
+        };
+        if let Some((folder, _)) = name.split_once('\\') {
+            // Сразу за всеми ключами «папка\…» расположен ключ «папка]».
+            range = ns.nodes.range(format!("{prefix}{folder}]")..);
+        } else {
+            entries.push((name.to_owned(), child.clone()));
+        }
+    }
+    if let Some(up) = parent.parent() {
+        for name in [".", ".."] {
+            if name > after {
+                let position = entries.partition_point(|(key, _)| key.as_str() < name);
+                if position < limit {
+                    let node = if name == "." {
+                        directory.clone()
+                    } else {
+                        ns.lookup(up)?
+                    };
+                    entries.insert(position, (name.to_owned(), node));
+                    entries.truncate(limit);
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn yad_directory(
     v: &Volume,
     node: &OpenFile,
     marker: *const u16,
     page: *mut c_void,
+    limit: u32,
 ) -> i32 {
     operation(|| {
         let parent = node.entry.lock().unwrap().key.clone();
-        let ns = v.directory(&parent, true)?;
-        let mut entries = std::collections::BTreeMap::new();
-        if let Some(up) = parent.parent() {
-            entries.insert(".".to_owned(), node.node.clone());
-            entries.insert("..".to_owned(), ns.lookup(up)?);
+        let mut prefix = key(&parent);
+        if !prefix.is_empty() {
+            prefix.push('\\');
         }
-        let parent_index = key(&parent);
-        for (index, child) in &ns.nodes {
-            if Path::new(index).parent() != Some(Path::new(&parent_index)) {
-                continue;
-            }
-            let name = Path::new(index)
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            entries.insert(name, child.clone());
-        }
-        drop(ns);
-        let after = if marker.is_null() {
+        let mut after = if marker.is_null() {
             String::new()
         } else {
             unsafe { U16CStr::from_ptr_str(marker) }
                 .to_string_lossy()
                 .to_uppercase()
         };
-        for (index, child) in
-            entries.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-        {
-            let entry = child.entry.lock().unwrap();
-            if entry.deleted {
-                continue;
+        loop {
+            let ns = v.directory(&parent, true)?;
+            let entries = directory_page(&ns, &parent, node, &prefix, &after, limit as usize)?;
+            drop(ns);
+            let last_page = entries.len() < limit as usize;
+            for (index, child) in entries {
+                let entry = child.entry.lock().unwrap();
+                after = index;
+                if entry.deleted {
+                    continue;
+                }
+                let name = if after == "." || after == ".." {
+                    after.as_str()
+                } else {
+                    entry
+                        .key
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or(STATUS_OBJECT_NAME_INVALID)?
+                };
+                let name: Vec<_> = name.encode_utf16().collect();
+                let info = v.info(&entry)?;
+                if unsafe { yad_fill(page, name.as_ptr(), name.len() as u16, &info) } == 0 {
+                    return Err(STATUS_BUFFER_OVERFLOW);
+                }
             }
-            let name = if index == "." || index == ".." {
-                index.as_str()
-            } else {
-                entry
-                    .key
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or(STATUS_OBJECT_NAME_INVALID)?
-            };
-            let name: Vec<_> = name.encode_utf16().collect();
-            let info = v.info(&entry)?;
-            if unsafe { yad_fill(page, name.as_ptr(), name.len() as u16, &info) } == 0 {
-                return Err(STATUS_BUFFER_OVERFLOW);
+            if last_page {
+                return Ok(());
             }
         }
-        Ok(())
     })
 }
 
@@ -330,6 +370,51 @@ extern "C" fn yad_directory(
 mod tests {
     use super::*;
     use crate::tests::{TestRoot, fixture::Server};
+
+    #[test]
+    fn directory_pages_resume_in_name_order_after_changes_and_skip_nested_paths() -> Result<()> {
+        let server = Server::new();
+        let storage = TestRoot::new();
+        let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+        let mut ns = volume.namespace.lock().unwrap();
+        let folder = Path::new("Folder");
+        let dir = Entry::new(
+            folder.into(),
+            make_resource("disk:/Folder".into(), Kind::Dir),
+        )
+        .into_node();
+        ns.nodes.insert(key(folder), dir.clone());
+        for name in ["!first", ".hidden", "A", "A.txt", "a]", "MiXeD", "ß"] {
+            ns.nodes.insert(key(&folder.join(name)), dir.clone());
+        }
+        for i in 0..4096 {
+            ns.nodes
+                .insert(format!("FOLDER\\A\\NESTED{i:04}"), dir.clone());
+            ns.nodes
+                .insert(format!("FOLDER2\\OTHER{i:04}"), dir.clone());
+        }
+        let root = ns.lookup(Path::new("")).unwrap();
+        let names =
+            |page: Vec<(String, Node)>| page.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(
+            names(directory_page(&ns, Path::new(""), &root, "", "", 2).unwrap()),
+            ["FOLDER"]
+        );
+        let page = |ns: &Namespace, marker: &str| {
+            directory_page(ns, folder, &dir, "FOLDER\\", marker, 2).unwrap()
+        };
+        assert_eq!(names(page(&ns, "")), ["!FIRST", "."]);
+        let second = page(&ns, ".");
+        assert!(Arc::ptr_eq(&second[0].1, &root));
+        assert_eq!(names(second), ["..", ".HIDDEN"]);
+        assert_eq!(names(page(&ns, ".HIDDEN")), ["A", "A.TXT"]);
+        ns.nodes.remove("FOLDER\\A.TXT");
+        ns.nodes.insert("FOLDER\\A0".into(), dir.clone());
+        assert_eq!(names(page(&ns, "A.TXT")), ["A0", "A]"]);
+        assert_eq!(names(page(&ns, "A]")), ["MIXED", "SS"]);
+        assert!(page(&ns, "SS").is_empty());
+        Ok(())
+    }
 
     #[test]
     fn exact_directory_queries_return_the_display_name_and_existing_file_index() -> Result<()> {

@@ -8,7 +8,7 @@ YadClient подключает Яндекс Диск (`Y:`) и Облако Mail
 
 ## Установка
 
-Скачайте и запустите установщик **YadClient 0.4.16 для Windows x64**. В комплект входит подписанный установщик WinFsp 2.2.26323. Windows может запросить права администратора для установки драйвера. [Скачать русский установщик](https://github.com/sheinv78/YadClient/releases/download/v0.4.16/YadClient-0.4.16-x64.exe) · [История изменений](CHANGELOG.md) · [Все версии](https://github.com/sheinv78/YadClient/releases) · [Сборка из исходников](#сборка-и-проверка)
+Скачайте и запустите установщик **YadClient 0.4.17 для Windows x64**. В комплект входит подписанный установщик WinFsp 2.2.26323. Windows может запросить права администратора для установки драйвера. [Скачать русский установщик](https://github.com/sheinv78/YadClient/releases/download/v0.4.17/YadClient-0.4.17-x64.exe) · [История изменений](CHANGELOG.md) · [Все версии](https://github.com/sheinv78/YadClient/releases) · [Сборка из исходников](#сборка-и-проверка)
 
 ### Как обновиться
 

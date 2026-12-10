@@ -33,6 +33,7 @@ pub struct State {
     pub upload_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
     pub async_writes: bool,
+    pub pending_operation_polls: usize,
     pub completed_operations: usize,
     pub trash: Vec<(String, Option<Vec<u8>>)>,
 }
@@ -81,6 +82,7 @@ impl Server {
             upload_gate: None,
             fail_move: false,
             async_writes: false,
+            pending_operation_polls: 0,
             completed_operations: 0,
             trash: Vec::new(),
         }));
@@ -245,8 +247,13 @@ fn respond(
         "/v1/disk/operations/transfer"
         | "/v1/disk/operations/move"
         | "/v1/disk/operations/delete" => {
-            state.completed_operations += 1;
-            json!({"status":"success"})
+            if state.pending_operation_polls > 0 {
+                state.pending_operation_polls -= 1;
+                json!({"status":"in-progress"})
+            } else {
+                state.completed_operations += 1;
+                json!({"status":"success"})
+            }
         }
         "/v1/disk/resources/upload" => {
             assert_eq!(pairs["overwrite"], "false");
@@ -369,7 +376,8 @@ fn respond(
                     item
                 })
                 .collect::<Vec<_>>();
-            let page = json!({"_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(2).collect::<Vec<_>>()}});
+            let limit = pairs["limit"].parse::<usize>().unwrap().min(2);
+            let page = json!({"path": path, "type": "dir", "_embedded":{"offset":offset,"total":items.len(),"items":items.iter().skip(offset).take(limit).collect::<Vec<_>>()}});
             if state
                 .listing_gate
                 .as_ref()

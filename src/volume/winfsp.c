@@ -20,7 +20,7 @@ extern NTSTATUS yad_can_delete(void *, void *);
 extern NTSTATUS yad_remove(void *, void *);
 extern NTSTATUS yad_rename(void *, void *, PCWSTR, BOOLEAN);
 extern void yad_close(void *, void *);
-extern NTSTATUS yad_directory(void *, void *, PCWSTR, void *);
+extern NTSTATUS yad_directory(void *, void *, PCWSTR, void *, ULONG);
 extern NTSTATUS yad_find_entry(void *, void *, PCWSTR, FSP_FSCTL_FILE_INFO *, PWSTR, UINT16 *);
 extern NTSTATUS yad_space(void *, UINT64 *, UINT64 *);
 
@@ -126,7 +126,8 @@ BOOLEAN yad_fill(void *context, PCWSTR name, UINT16 length, const FSP_FSCTL_FILE
 static NTSTATUS directory(FSP_FILE_SYSTEM *fs, PVOID handle, PWSTR pattern, PWSTR marker,
     PVOID buffer, ULONG length, PULONG count) {
     DirectoryPage page = { buffer, length, count };
-    NTSTATUS result = yad_directory(data(fs)->volume, handle, marker, &page);
+    NTSTATUS result = yad_directory(data(fs)->volume, handle, marker, &page,
+        length / sizeof(FSP_FSCTL_DIR_INFO) + 1);
     if (result == STATUS_BUFFER_OVERFLOW) return STATUS_SUCCESS;
     if (NT_SUCCESS(result)) FspFileSystemAddDirInfo(NULL, buffer, length, count);
     return result;
