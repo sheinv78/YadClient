@@ -79,9 +79,6 @@ pub(crate) trait CloudStorage: Send + Sync {
     }
     fn resource(&self, path: &str) -> Result<Option<Resource>>;
     fn mkdir(&self, path: &str) -> Result<()>;
-    fn copy_new(&self, _from: &Resource, _to: &str) -> Result<()> {
-        Err("Server-side copy is unavailable".into())
-    }
     fn rename_entry(&self, from: &Resource, to: &str, replaced: Option<&Resource>) -> Result<()>;
     fn remove(&self, entry: &Resource) -> Result<()>;
     fn publish(&self, op: &Upload, original: &Resource, payload: &Path) -> Result<Resource>;

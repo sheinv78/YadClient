@@ -7,12 +7,9 @@ typedef struct {
     void *volume;
     PSECURITY_DESCRIPTOR security;
     WCHAR label[32];
-    BYTE copy_mode;
 } MountData;
 
 extern NTSTATUS yad_lookup(void *, PCWSTR, UINT32 *);
-extern NTSTATUS yad_copy_token(void *, void *, UINT64, ULONG, BYTE *, UINT64 *);
-extern NTSTATUS yad_write_copy(void *, void *, const BYTE *, UINT64);
 extern NTSTATUS yad_open(void *, PCWSTR, BOOLEAN, UINT32, void **, FSP_FSCTL_FILE_INFO *);
 extern NTSTATUS yad_info(void *, void *, FSP_FSCTL_FILE_INFO *);
 extern NTSTATUS yad_read(void *, void *, void *, UINT64, ULONG, ULONG *);
@@ -166,63 +163,12 @@ static NTSTATUS dir_info_by_name(FSP_FILE_SYSTEM *fs, PVOID parent, PWSTR name, 
     return result;
 }
 
-static NTSTATUS copy_control(FSP_FILE_SYSTEM *fs, PVOID handle, UINT32 code, PVOID input,
-    ULONG in_len, PVOID output, ULONG out_len, PULONG transferred) {
-    MountData *mount = data(fs);
-    *transferred = 0;
-    if (!mount->copy_mode) return STATUS_INVALID_DEVICE_REQUEST;
-    // Частные коды позволяют проверить тот же протокол на штатном драйвере в тестовой сборке.
-    if (mount->copy_mode == 2) {
-        if (code == CTL_CODE(0x8001, 0x900, METHOD_BUFFERED, FILE_READ_ACCESS)) code = FSCTL_OFFLOAD_READ;
-        if (code == CTL_CODE(0x8001, 0x901, METHOD_BUFFERED, FILE_WRITE_ACCESS)) code = FSCTL_OFFLOAD_WRITE;
-    }
-    const BYTE header[8] = {0x80, 'Y', 'A', 'D', 0, 0, 1, 0xf8};
-    if (code == FSCTL_OFFLOAD_READ) {
-        FSCTL_OFFLOAD_READ_INPUT in;
-        FSCTL_OFFLOAD_READ_OUTPUT out = {0};
-        if (in_len < sizeof in || out_len < sizeof out) return STATUS_INVALID_PARAMETER;
-        memcpy(&in, input, sizeof in);
-        if (in.Size != sizeof in || in.Flags || in.Reserved) return STATUS_INVALID_PARAMETER;
-        if (in.FileOffset) return STATUS_OFFLOAD_READ_FILE_NOT_SUPPORTED;
-        NTSTATUS status = yad_copy_token(mount->volume, handle, in.CopyLength, in.TokenTimeToLive,
-            out.Token + sizeof header, &out.TransferLength);
-        if (!NT_SUCCESS(status)) return status;
-        out.Size = sizeof out;
-        memcpy(out.Token, header, sizeof header);
-        memcpy(output, &out, sizeof out);
-        *transferred = sizeof out;
-        return STATUS_SUCCESS;
-    }
-    if (code == FSCTL_OFFLOAD_WRITE) {
-        FSCTL_OFFLOAD_WRITE_INPUT in;
-        FSCTL_OFFLOAD_WRITE_OUTPUT out = {0};
-        ULONG reply_size = sizeof out + sizeof(FSP_FSCTL_FILE_INFO);
-        if (in_len < sizeof in || out_len < reply_size) return STATUS_INVALID_PARAMETER;
-        memcpy(&in, input, sizeof in);
-        if (in.Size != sizeof in || in.Flags) return STATUS_INVALID_PARAMETER;
-        if (in.FileOffset || in.TransferOffset || memcmp(in.Token, header, sizeof header))
-            return STATUS_OFFLOAD_WRITE_FILE_NOT_SUPPORTED;
-        NTSTATUS status = yad_write_copy(mount->volume, handle, in.Token + sizeof header, in.CopyLength);
-        if (!NT_SUCCESS(status)) return status;
-        out.Size = sizeof out;
-        out.LengthWritten = in.CopyLength;
-        memcpy(output, &out, sizeof out);
-        FSP_FSCTL_FILE_INFO info;
-        status = yad_info(mount->volume, handle, &info);
-        if (!NT_SUCCESS(status)) return status;
-        memcpy((BYTE *)output + sizeof out, &info, sizeof info);
-        *transferred = reply_size;
-        return STATUS_SUCCESS;
-    }
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
 static FSP_FILE_SYSTEM_INTERFACE operations = {
     .GetVolumeInfo = volume_info, .GetSecurityByName = by_name, .Create = create, .Open = open_file,
     .Overwrite = overwrite, .Cleanup = cleanup, .Close = close_file, .Read = read_file,
     .Write = write_file, .Flush = flush, .GetFileInfo = file_info, .SetBasicInfo = set_basic_info, .SetFileSize = resize,
     .CanDelete = can_delete, .Rename = rename_file, .GetSecurity = security, .ReadDirectory = directory,
-    .GetDirInfoByName = dir_info_by_name, .Control = copy_control
+    .GetDirInfoByName = dir_info_by_name
 };
 
 static NTSTATUS owner_security(PSECURITY_DESCRIPTOR *result) {
@@ -243,7 +189,7 @@ static NTSTATUS owner_security(PSECURITY_DESCRIPTOR *result) {
         ? STATUS_SUCCESS : FspNtStatusFromWin32(GetLastError());
 }
 
-NTSTATUS yad_mount(void *volume, WCHAR letter, PCWSTR label, UINT32 serial, BYTE copy_mode, FSP_FILE_SYSTEM **out) {
+NTSTATUS yad_mount(void *volume, WCHAR letter, PCWSTR label, UINT32 serial, FSP_FILE_SYSTEM **out) {
     FSP_FSCTL_VOLUME_PARAMS params = {0};
     params.SectorSize = 512;
     params.SectorsPerAllocationUnit = 8;
@@ -256,12 +202,10 @@ NTSTATUS yad_mount(void *volume, WCHAR letter, PCWSTR label, UINT32 serial, BYTE
     params.UmFileContextIsUserContext2 = 1;
     params.PassQueryDirectoryFileName = 1;
     params.FlushAndPurgeOnCleanup = 1;
-    params.DeviceControl = copy_mode != 0;
     wcscpy_s(params.FileSystemName, _countof(params.FileSystemName), L"YadClient");
     MountData *mount = calloc(1, sizeof *mount);
     if (!mount) return STATUS_INSUFFICIENT_RESOURCES;
     mount->volume = volume;
-    mount->copy_mode = copy_mode;
     wcsncpy_s(mount->label, _countof(mount->label), label, _TRUNCATE);
     NTSTATUS result = owner_security(&mount->security);
     FSP_FILE_SYSTEM *fs = NULL;

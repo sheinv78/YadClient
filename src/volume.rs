@@ -3,7 +3,6 @@ mod handler;
 mod library;
 mod listings;
 mod native;
-mod offload;
 mod spool;
 #[cfg(test)]
 mod tests;
@@ -135,6 +134,20 @@ fn status(error: crate::Error) -> i32 {
 }
 
 impl Entry {
+    fn has_copy(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.copied.is_some())
+    }
+
+    fn finish_copy(&mut self, volume: &Volume) -> OperationResult<()> {
+        if self.has_copy() {
+            self.publish(volume).map_err(status)?;
+            if self.deleted {
+                return Err(STATUS_FILE_INVALID);
+            }
+        }
+        Ok(())
+    }
+
     fn new(key: PathBuf, resource: Resource) -> Self {
         Self {
             id: hash(&resource.path),
@@ -377,7 +390,6 @@ pub(crate) struct Volume {
     namespace: Mutex<Namespace>,
     directory_ready: Condvar,
     open_files: Mutex<HashMap<usize, Box<OpenFile>>>,
-    copy_tokens: Mutex<offload::Tokens>,
 }
 
 impl Volume {
@@ -415,7 +427,6 @@ impl Volume {
             serial: hash(account) as u32,
             label: U16CString::from_str(label)?,
             open_files: Mutex::new(HashMap::new()),
-            copy_tokens: Mutex::default(),
             directory_ready: Condvar::new(),
             namespace: Mutex::new(Namespace {
                 nodes,

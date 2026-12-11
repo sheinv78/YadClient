@@ -27,7 +27,6 @@ unsafe extern "C" {
         letter: u16,
         label: *const u16,
         serial: u32,
-        copy_mode: u8,
         fs: *mut *mut c_void,
     ) -> i32;
     fn yad_unmount(fs: *mut c_void);
@@ -44,13 +43,6 @@ impl<'a> Mount<'a> {
                 letter as u16,
                 volume.label.as_ptr(),
                 volume.serial,
-                if volume.disk.provider() != crate::Provider::Yandex {
-                    0
-                } else if cfg!(test) {
-                    2
-                } else {
-                    1
-                },
                 &mut fs,
             )
         };
@@ -85,25 +77,6 @@ fn operation(f: impl FnOnce() -> OperationResult<()>) -> i32 {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn yad_copy_token(
-    v: &Volume,
-    file: &OpenFile,
-    length: u64,
-    ttl_ms: u32,
-    token: &mut [u8; 32],
-    size: &mut u64,
-) -> i32 {
-    operation(|| {
-        (*token, *size) = v.copy_token(file, length, ttl_ms)?;
-        Ok(())
-    })
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn yad_write_copy(v: &Volume, file: &OpenFile, token: &[u8; 32], length: u64) -> i32 {
-    operation(|| v.write_copy(file, *token, length))
-}
 #[unsafe(no_mangle)]
 extern "C" fn yad_lookup(v: &Volume, name: *const u16, attrs: &mut u32) -> i32 {
     operation(|| {

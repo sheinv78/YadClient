@@ -209,50 +209,6 @@ impl Pending {
         Ok(Published::Resource(saved))
     }
 
-    pub(super) fn prepare_copy(
-        &mut self,
-        spool: &Path,
-        disk: &dyn CloudStorage,
-        source: &Resource,
-    ) -> Result<()> {
-        if !disk
-            .resource(&source.path)?
-            .is_some_and(|r| r.path == source.path && Self::matches_snapshot(&r, source))
-        {
-            return Err("The copy source changed".into());
-        }
-        let mut next = self.clone();
-        let mut snapshot = source.clone();
-        snapshot.name = catalog::conflict_name(&self.key, Language::preferred())?;
-        let (parent, _) = self
-            .original
-            .path
-            .rsplit_once('/')
-            .ok_or("Missing remote parent")?;
-        snapshot.path = format!("{parent}/{}", snapshot.name);
-        // Старые версии должны остановить восстановление, пока данные находятся в облачном временном файле.
-        next.id = format!("copy-{}", self.id);
-        next.copied = Some(snapshot.clone());
-        next.preparing_copy = true;
-        next.save(spool, true)?;
-        let result = (|| -> Result<()> {
-            disk.copy_new(source, &snapshot.path)?;
-            let saved = disk
-                .resource(&snapshot.path)?
-                .filter(|r| Self::matches_snapshot(r, &snapshot) && r.path == snapshot.path)
-                .ok_or("Staged copy does not match the source version")?;
-            next.copied = Some(saved);
-            next.preparing_copy = false;
-            next.save(spool, true)
-        })();
-        if let Err(error) = result {
-            self.save(spool, true)?;
-            return Err(error);
-        }
-        *self = next;
-        Ok(())
-    }
-
     fn matches_snapshot(r: &Resource, snapshot: &Resource) -> bool {
         r.kind == Kind::File
             && r.size == snapshot.size

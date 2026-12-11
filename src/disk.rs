@@ -330,13 +330,6 @@ fn listed_download_link_reads_the_expected_photo_version() -> Result<()> {
 }
 
 impl CloudStorage for Disk {
-    fn copy_new(&self, from: &Resource, to: &str) -> Result<()> {
-        self.finish(self.request(
-            Method::POST,
-            "/resources/copy",
-            &[("from", &from.path), ("path", to), ("overwrite", "false")],
-        )?)
-    }
     fn provider(&self) -> crate::Provider {
         crate::Provider::Yandex
     }

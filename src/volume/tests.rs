@@ -41,54 +41,35 @@ fn stopping_between_uploads_preserves_the_remaining_files_for_reconnect() -> Res
 }
 
 #[test]
-fn offload_tokens_are_volume_scoped_and_recovery_publishes_only_verified_bytes() -> Result<()> {
+fn legacy_staged_copy_is_published_after_restart() -> Result<()> {
     let server = Server::new();
     let storage = TestRoot::new();
-    let volume = Volume::new(server.disk(), "one", "Test", &storage.0)?;
-    let source = volume.lookup(&Path::new("Архив").join(LEAF)).unwrap();
-    let (token, size) = volume.copy_token(&source, u64::MAX, 0).unwrap();
-    assert!(volume.copy_token(&source, size - 1, 0).is_err());
-    let name = U16CString::from_str("restored.bin")?;
-    let second = Volume::new(server.disk(), "two", "Test", &storage.0)?;
-    let (foreign, _) = second.open(&name, true, 0).unwrap();
-    assert!(second.write_copy(&foreign, token, size).is_err());
-    let (dest, _) = volume.open(&name, true, 0).unwrap();
-    assert!(volume.write_copy(&dest, token, size - 1).is_err());
-    volume.write_copy(&dest, token, size).unwrap();
-    assert_eq!(volume.info(&dest.entry.lock().unwrap()).unwrap().size, size);
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let (dest, _) = volume
+        .open(&U16CString::from_str("restored.bin")?, true, 0)
+        .unwrap();
+    let spool = volume.spool.clone();
+    let queued = dest.entry.lock().unwrap().pending.clone().unwrap();
+    let mut record = serde_json::to_value(queued)?;
+    let id = record["id"].as_str().unwrap().to_owned();
+    let stage = record["stage"].as_str().unwrap().to_owned();
+    {
+        let mut state = server.state.lock().unwrap();
+        let data = state.files[FILE].clone();
+        state.files.insert(stage.clone(), data);
+    }
+    record["id"] = format!("copy-{id}").into();
+    record["copied"] = serde_json::to_value(volume.disk.resource(&stage)?.unwrap())?;
+    std::fs::write(
+        spool.join(format!("{id}.json")),
+        serde_json::to_vec(&record)?,
+    )?;
     drop(volume);
-    let restored = Volume::new(server.disk(), "one", "Test", &storage.0)?;
+    let restored = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
     restored.retry(true)?;
     let state = server.state.lock().unwrap();
     assert_eq!(state.files["disk:/restored.bin"], state.files[FILE]);
     assert_eq!((state.bytes_requested, state.uploaded_bytes), (0, 0));
-    Ok(())
-}
-
-#[test]
-fn changed_copy_source_preserves_the_local_destination() -> Result<()> {
-    let server = Server::new();
-    let storage = TestRoot::new();
-    let volume = Volume::new(server.disk(), "one", "Test", &storage.0)?;
-    let source = volume.lookup(&Path::new("Архив").join(LEAF)).unwrap();
-    let (token, size) = volume.copy_token(&source, u64::MAX, 0).unwrap();
-    let (dest, _) = volume
-        .open(&U16CString::from_str("local.bin")?, true, 0)
-        .unwrap();
-    volume.write(&dest, 0, b"local", false, false).unwrap();
-    server
-        .state
-        .lock()
-        .unwrap()
-        .files
-        .get_mut(FILE)
-        .unwrap()
-        .as_mut()
-        .unwrap()[0] ^= 1;
-    assert!(volume.write_copy(&dest, token, size).is_err());
-    let mut buffer = [0; 5];
-    volume.read(&OpenFile::new(dest), 0, &mut buffer).unwrap();
-    assert_eq!(&buffer, b"local");
     Ok(())
 }
 

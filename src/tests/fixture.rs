@@ -298,12 +298,8 @@ fn respond(
             }
             reply
         }
-        "/v1/disk/resources/move" | "/v1/disk/resources/copy" => {
+        "/v1/disk/resources/move" => {
             assert_eq!(method, "POST");
-            let copy = url.path().ends_with("/copy");
-            if copy {
-                assert_eq!(pairs["overwrite"], "false");
-            }
             let replace = pairs["overwrite"] == "true";
             if replace {
                 assert!(
@@ -328,11 +324,7 @@ fn respond(
                 .cloned()
                 .collect();
             for key in keys {
-                let data = if copy {
-                    state.files[&key].clone()
-                } else {
-                    state.files.remove(&key).unwrap()
-                };
+                let data = state.files.remove(&key).unwrap();
                 state
                     .files
                     .insert(format!("{path}{}", &key[from.len()..]), data);
