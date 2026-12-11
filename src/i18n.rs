@@ -152,6 +152,7 @@ messages! {
     ChooseAndConnect => ("Выберите букву и нажмите «Подключить».", "Choose a drive letter and select Connect."),
     Syncing => ("Синхронизируем файлы…", "Syncing files…"),
     Current => ("Сверка завершена. Ожидаем изменений.", "Up to date. Waiting for changes."),
+    DeleteFailed => ("Не удалось завершить удаление.", "Could not complete deletion."),
     Retrying => ("Ожидаем повторной попытки.", "Waiting to retry."),
     SignInFailed => ("Не удалось войти.", "Sign-in failed."),
     ConnectFailed => ("Не удалось подключить диск.", "Could not connect the drive."),

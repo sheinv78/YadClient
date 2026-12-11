@@ -8,7 +8,7 @@ YadClient mounts Yandex Disk (`Y:`) and Mail.ru Cloud (`O:`) as drives in Window
 
 ## Installation
 
-Download and run **YadClient 0.4.17 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.17/YadClient-0.4.17-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
+Download and run **YadClient 0.4.19 for Windows x64**. The offline installer includes the signed WinFsp 2.2.26323 package. Windows may request administrator permission to install the driver. [Download the English installer](https://github.com/sheinv78/YadClient/releases/download/v0.4.19/YadClient-0.4.19-x64-en-US.exe) · [Changelog (in Russian)](CHANGELOG.md) · [All releases](https://github.com/sheinv78/YadClient/releases) · [Build from source](#build-and-test)
 
 ### How to update
 
@@ -57,9 +57,28 @@ With YadClient 0.3.5, reading a file of about 512 KiB took 0.98 s on the first o
 
 Listing a folder containing 81 files took 1.71 s with an empty directory cache and 0.6–0.8 ms across two remounts with the saved cache.
 
-Closing a file queues its contents for upload. YadClient verifies the checksum before retiring the local copy. Failed transfers are retried. Pending files survive a restart and are stored by account under `%LOCALAPPDATA%\YadClient\uploads` for Yandex or `%LOCALAPPDATA%\YadClient\Mail\uploads` for Mail.ru. If another device changes the cloud version, the client saves its edits as a separate copy. Yandex Disk moves deleted files to its Trash. For Mail.ru, the client sends a WebDAV `DELETE` request.
+Closing a file queues its contents for upload. YadClient verifies the checksum before retiring the local copy. Failed transfers are retried. Pending files survive a restart and are stored by account under `%LOCALAPPDATA%\YadClient\uploads` for Yandex or `%LOCALAPPDATA%\YadClient\Mail\uploads` for Mail.ru. If another device changes the cloud version, the client saves its edits as a separate copy.
+
+Yandex Disk sets a limit of 40 REST API requests per second. Copying, deleting, and browsing folders share one request queue in the client. Requests for upload and download links and operation status checks all count toward the limit. File transfers over those links can continue in parallel. On HTTP 429, the client reduces the request rate, honors `Retry-After`, and gradually returns to the original rate after successful responses. [Section 2.2 of the Yandex Disk API Terms of Use](https://yandex.ru/legal/disk_api/en/)
+
+When you delete multiple files, the client records the requests on disk and processes them in parallel. A file can disappear from Explorer before the cloud confirms deletion. Removing its parent folder waits for confirmation. If the server refuses a deletion, the client shows an error and refreshes the listing. Yandex Disk moves deleted files to its Trash. For Mail.ru, the client sends a WebDAV `DELETE` request.
 
 When a Mail.ru file has no strong version identifier, edits are saved as a separate copy. If Mail.ru does not report free space over WebDAV, Explorer displays the space available for the local upload queue. The service enforces account quotas on upload.
+
+### Folder deletion on Yandex Disk
+
+Each run used a fresh copy of the same folder on one Yandex Disk account. It contained 118 files in a tree with 5 subdirectories (37.3 MB). Timing started when recursive deletion began on the WinFsp drive and stopped when the Windows call returned. After each successful run, the test used the API to confirm the copy was gone and verified the original files' sizes and MD5 checksums.
+
+| Build | Deletion time |
+|---|---:|
+| 0.4.18, sequential deletion | 199.56 s |
+| Test build, 4 background workers | 55.80 s |
+| Test build, 12 background workers | 37.87 s |
+| 0.4.19 candidate, 12 workers and shared request rate limiter | **39.32 s** |
+
+Each configuration was timed once. The first three runs preceded the shared request rate limiter. With 24 workers and no shared limiter, Yandex returned HTTP 429 and the deletion stopped early.
+
+There were no concurrent file edits during the 0.4.19 candidate run. The Windows call returned in 39.32 s, a 5.1× speedup over 0.4.18. The Yandex API confirmed the folder was gone 39.66 s after deletion began.
 
 ## Command line
 

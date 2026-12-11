@@ -118,6 +118,55 @@ pub(crate) fn check_copy_of_cloud_only_file(server: &Server, root: &Path) -> Res
     Ok(())
 }
 
+fn check_copy_and_listing_during_bulk_delete(server: &Server, root: &Path) -> Result<()> {
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    server.state.lock().unwrap().delete_gate = Some(("disk:/batch/00", started, gate));
+    std::thread::scope(|scope| -> Result<()> {
+        let deletion = scope.spawn(|| fs::remove_dir_all(root.join("batch")));
+        waiting.recv_timeout(Duration::from_secs(5))?;
+        wait_for(Duration::from_secs(3), || {
+            server
+                .state
+                .lock()
+                .unwrap()
+                .trash
+                .iter()
+                .any(|(path, _)| path.starts_with("disk:/batch/"))
+        })?;
+        assert!(
+            fs::read_dir(root.join("parallel-listing"))?
+                .collect::<io::Result<Vec<_>>>()?
+                .iter()
+                .any(|entry| entry.file_name() == "marker.txt")
+        );
+        // Ожидаем появления всех байтов копии на сервере при незавершённом DELETE.
+        check_copy_of_cloud_only_file(server, root)?;
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .contains_key("disk:/batch/00")
+        );
+        assert!(!deletion.is_finished());
+        release.send(())?;
+        deletion.join().unwrap()?;
+        Ok(())
+    })?;
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .keys()
+            .any(|path| path == "disk:/batch" || path.starts_with("disk:/batch/"))
+    );
+    Ok(())
+}
+
 pub(crate) fn check_new_folder_name(server: &Server, root: &Path) -> Result<()> {
     let placeholder = root.join("Новая папка");
     let final_path = root.join("Проект");
@@ -218,6 +267,9 @@ fn check_unrelated_io_during_delete(server: &Server, root: &Path) -> Result<()> 
 fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
     let server = Server::new();
     server.state.lock().unwrap().files.extend([
+        ("disk:/batch".into(), None),
+        ("disk:/parallel-listing".into(), None),
+        ("disk:/parallel-listing/marker.txt".into(), Some(Vec::new())),
         ("disk:/slow-delete".into(), None),
         ("disk:/independent".into(), None),
         (
@@ -225,6 +277,12 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
             Some(b"independent bytes".to_vec()),
         ),
     ]);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .extend((0..32).map(|i| (format!("disk:/batch/{i:02}"), Some(vec![i]))));
     let storage = TestRoot::new();
     let letter = drive::preferred();
     let root = drive::Drive::path(letter);
@@ -280,8 +338,8 @@ fn winfsp_volume_reads_writes_and_recovers_unconfirmed_uploads() -> Result<()> {
                 })?;
                 check_new_document_during_upload(&server, &root)?;
                 check_new_folder_name(&server, &root)?;
-                check_copy_of_cloud_only_file(&server, &root)?;
                 check_unrelated_io_during_delete(&server, &root)?;
+                check_copy_and_listing_during_bulk_delete(&server, &root)?;
                 let expected = server.state.lock().unwrap().files[FILE].clone().unwrap();
                 assert_eq!(fs::read(root.join("Архив").join(LEAF))?, expected);
                 fs::write(root.join("write.txt"), b"a document")?;

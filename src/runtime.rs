@@ -162,6 +162,7 @@ pub enum Progress {
     Syncing,
     Current,
     Retrying(String),
+    DeleteFailed(String),
 }
 
 fn storage() -> Result<PathBuf> {

@@ -33,6 +33,7 @@ pub struct State {
     pub expired_links: bool,
     pub fail_listing: bool,
     pub listing_gate: Option<RequestGate>,
+    pub delete_delay: std::time::Duration,
     pub delete_gate: Option<RequestGate>,
     pub upload_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     pub fail_move: bool,
@@ -85,6 +86,7 @@ impl Server {
             fail_listing: false,
             listing_gate: None,
             delete_gate: None,
+            delete_delay: Default::default(),
             upload_gate: None,
             fail_move: false,
             async_writes: false,
@@ -122,28 +124,32 @@ impl Server {
                 ];
                 reader.read_exact(&mut body).unwrap();
                 let mut state = shared.lock().unwrap();
-                if method == "DELETE"
-                    && url.path() == "/v1/disk/resources"
-                    && state.delete_gate.as_ref().is_some_and(|(path, _, _)| {
+                if method == "DELETE" && url.path() == "/v1/disk/resources" {
+                    let gate_matches = state.delete_gate.as_ref().is_some_and(|(path, _, _)| {
                         url.query_pairs()
                             .any(|(key, value)| key == "path" && value == *path)
-                    })
-                    && let Some((_, started, release)) = state.delete_gate.take()
-                {
-                    let shared = shared.clone();
-                    thread::spawn(move || {
-                        let _ = started.send(());
-                        let _ = release.recv_timeout(std::time::Duration::from_secs(8));
-                        respond(
-                            &mut stream,
-                            "DELETE",
-                            &url,
-                            &headers,
-                            body,
-                            &mut shared.lock().unwrap(),
-                        );
                     });
-                    continue;
+                    if gate_matches || !state.delete_delay.is_zero() {
+                        let gate = gate_matches.then(|| state.delete_gate.take().unwrap());
+                        let delay = state.delete_delay;
+                        let shared = shared.clone();
+                        thread::spawn(move || {
+                            if let Some((_, started, release)) = gate {
+                                let _ = started.send(());
+                                let _ = release.recv_timeout(std::time::Duration::from_secs(8));
+                            }
+                            std::thread::sleep(delay);
+                            respond(
+                                &mut stream,
+                                "DELETE",
+                                &url,
+                                &headers,
+                                body,
+                                &mut shared.lock().unwrap(),
+                            );
+                        });
+                        continue;
+                    }
                 }
                 respond(&mut stream, method, &url, &headers, body, &mut state);
             }

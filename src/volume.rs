@@ -1,4 +1,5 @@
 mod cache;
+mod deletion;
 mod handler;
 mod library;
 mod listings;
@@ -246,6 +247,7 @@ impl Entry {
 }
 
 struct Namespace {
+    deletes: deletion::DeleteQueue,
     nodes: Table,
     deleting: HashSet<String>,
     listed: HashMap<String, Listing>,
@@ -318,6 +320,9 @@ impl Namespace {
 
     fn lookup(&self, path: &Path) -> OperationResult<Node> {
         let index = key(path);
+        if self.deletes.contains(&index) {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
         self.ensure_available(&index)?;
         self.nodes
             .get(&index)
@@ -429,6 +434,7 @@ impl Volume {
             open_files: Mutex::new(HashMap::new()),
             directory_ready: Condvar::new(),
             namespace: Mutex::new(Namespace {
+                deletes: Default::default(),
                 nodes,
                 deleting: HashSet::new(),
                 listed: HashMap::new(),
@@ -459,6 +465,10 @@ impl Volume {
     fn writable_parent(&self, path: &Path) -> OperationResult<MutexGuard<'_, Namespace>> {
         loop {
             let mut ns = self.parent_directory(path, false)?;
+            if ns.deletes.conflicts(&key(path)) {
+                drop(self.directory_ready.wait(ns).unwrap());
+                continue;
+            }
             ns.ensure_mutable(&key(path))?;
             let Some(parent) = path.parent() else {
                 return Ok(ns);
@@ -874,6 +884,19 @@ impl Volume {
         if !crate::drive::available(letter) {
             return Err(crate::i18n::Text::DriveOccupied.into());
         }
+        let result =
+            self.with_delete_workers(|| self.serve_mounted(letter, &mut stop, ready, &mut report));
+        self.save_listings();
+        result
+    }
+
+    fn serve_mounted(
+        &self,
+        letter: char,
+        mut stop: impl FnMut(u32) -> bool,
+        ready: impl FnOnce() -> Result<()>,
+        mut report: impl FnMut(Progress),
+    ) -> Result<()> {
         let mount = native::Mount::start(self, letter)?;
         let result = (|| -> Result<()> {
             let _appearance = crate::drive::Decoration::new(
@@ -889,6 +912,7 @@ impl Volume {
                 let state = self
                     .retry_until(false, || stop(0))
                     .unwrap_or_else(|error| Progress::Retrying(error.to_string()));
+                let state = self.namespace.lock().unwrap().deletes.progress(state);
                 if last.as_ref() != Some(&state) {
                     report(state.clone());
                     last = Some(state);
@@ -936,7 +960,6 @@ impl Volume {
             }
             Ok(())
         });
-        self.save_listings();
         result
     }
 }

@@ -201,7 +201,7 @@ extern "C" fn yad_can_delete(v: &Volume, node: &OpenFile) -> i32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn yad_remove(v: &Volume, node: &OpenFile) -> i32 {
-    let result = operation(|| v.remove(node));
+    let result = operation(|| v.remove_on_cleanup(node));
     if result < 0 {
         eprintln!("Delete on cleanup failed: {result:#x}");
     }

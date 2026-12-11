@@ -928,3 +928,91 @@ fn explorer_reuses_space_until_its_deadline() -> Result<()> {
     assert_eq!(server.state.lock().unwrap().requests, 2);
     Ok(())
 }
+
+#[test]
+#[ignore = "mounts a temporary WinFsp drive with a delayed local HTTP server"]
+fn mounted_folder_delete_overlaps_cloud_requests() -> Result<()> {
+    for queued in [false, true] {
+        let server = Server::new();
+        {
+            let mut state = server.state.lock().unwrap();
+            state.delete_delay = Duration::from_millis(200);
+            state.files.insert("disk:/folder".into(), None);
+            for i in 0..8 {
+                state
+                    .files
+                    .insert(format!("disk:/folder/{i}"), Some(vec![i]));
+            }
+        }
+        let storage = TestRoot::new();
+        let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+        let letter = crate::drive::preferred();
+        let run = || -> Result<Duration> {
+            let _mount = native::Mount::start(&volume, letter)?;
+            let target = crate::drive::Drive::path(letter).join("folder");
+            assert_eq!(std::fs::read_dir(&target)?.count(), 8);
+            let start = Instant::now();
+            std::fs::remove_dir_all(&target)?;
+            Ok(start.elapsed())
+        };
+        let duration = if queued {
+            volume.with_delete_workers(run)?
+        } else {
+            run()?
+        };
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.trash.len(), 9);
+        assert!(
+            state
+                .files
+                .keys()
+                .all(|path| !path.starts_with("disk:/folder"))
+        );
+        assert!(state.files.contains_key("disk:/untouched.txt"));
+        eprintln!("Queued {queued}, confirmed folder deletion in {duration:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_deletes_overlap_and_restore_the_name_on_version_conflict() -> Result<()> {
+    let server = Server::new();
+    let storage = TestRoot::new();
+    let volume = Volume::new(server.disk(), "fixture", "Test", &storage.0)?;
+    let first = volume.lookup(Path::new("empty.txt")).unwrap();
+    let second = volume.lookup(Path::new("untouched.txt")).unwrap();
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    server.state.lock().unwrap().delete_gate = Some(("disk:/empty.txt", started, gate));
+    volume.with_delete_workers(|| {
+        volume.remove_on_cleanup(&first).unwrap();
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        assert!(matches!(
+            volume.lookup(Path::new("empty.txt")),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        ));
+        volume.remove_on_cleanup(&second).unwrap();
+        let mut ns = volume.namespace.lock().unwrap();
+        while ns.deletes.contains("UNTOUCHED.TXT") {
+            let (next, timeout) = volume
+                .directory_ready
+                .wait_timeout(ns, Duration::from_secs(3))
+                .unwrap();
+            assert!(!timeout.timed_out());
+            ns = next;
+        }
+        drop(ns);
+        let mut state = server.state.lock().unwrap();
+        assert!(!state.files.contains_key("disk:/untouched.txt"));
+        state
+            .files
+            .insert("disk:/empty.txt".into(), Some(b"new version".to_vec()));
+        drop(state);
+        release.send(())?;
+        Ok(())
+    })?;
+    let restored = volume.lookup(Path::new("empty.txt")).unwrap();
+    assert_eq!(restored.entry.lock().unwrap().resource.size, Some(11));
+    assert_eq!(server.state.lock().unwrap().trash.len(), 1);
+    Ok(())
+}

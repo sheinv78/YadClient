@@ -1,8 +1,10 @@
+mod rate_limit;
+
 use crate::Result;
 use crate::i18n::Text;
 use crate::provider::{CloudStorage, ReadStream, http::validate_range};
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, RANGE};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, RANGE, RETRY_AFTER};
 use reqwest::{Method, StatusCode, Url, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,6 +12,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 const API: &str = "https://cloud-api.yandex.net/v1/disk";
 const PAGE_SIZE: usize = 200;
@@ -37,6 +41,7 @@ pub struct Disk {
     base: String,
     authorization: HeaderValue,
     listed_links: Mutex<DownloadLinks>,
+    rate_limiter: Arc<rate_limit::RateLimiter>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +102,66 @@ fn operation_poll_delays() -> impl Iterator<Item = Duration> {
         .map(Duration::from_millis)
 }
 
+struct RateLimitRetries {
+    retries: u32,
+    pause_budget: Duration,
+}
+
+impl Default for RateLimitRetries {
+    fn default() -> Self {
+        Self {
+            retries: 0,
+            pause_budget: Duration::from_secs(30),
+        }
+    }
+}
+
+fn retry_after_delay(value: &HeaderValue) -> Option<Duration> {
+    let value = value.to_str().ok()?;
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
+    Some(
+        (date - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
+impl RateLimitRetries {
+    fn send(
+        &mut self,
+        disk: &Disk,
+        retryable: bool,
+        request: impl Fn() -> RequestBuilder,
+    ) -> Result<Response> {
+        const MAX_RETRIES: u32 = 3;
+        loop {
+            let pending = request();
+            let generation = disk.rate_limiter.acquire(&mut self.pause_budget)?;
+            let response = pending.send().map_err(|e| e.without_url())?;
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                if response.status().is_success() {
+                    disk.rate_limiter.succeed(generation);
+                }
+                return Ok(response);
+            }
+            let delay = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(retry_after_delay)
+                .unwrap_or_else(|| Duration::from_secs(1 << self.retries));
+            disk.rate_limiter.throttle(generation, delay);
+            if !retryable || self.retries == MAX_RETRIES || delay > self.pause_budget {
+                return Ok(response);
+            }
+            self.retries += 1;
+        }
+    }
+}
+
 impl Disk {
     pub fn new(token: &str) -> Result<Self> {
         Self::connect(API, token)
@@ -125,18 +190,27 @@ impl Disk {
             base: base.to_owned(),
             authorization,
             listed_links: Mutex::default(),
+            rate_limiter: rate_limit::for_endpoint(base),
         })
     }
 
-    fn request(&self, method: Method, endpoint: &str, query: &[(&str, &str)]) -> Result<Response> {
-        Ok(self
-            .api
+    fn api_request(
+        &self,
+        method: Method,
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> RequestBuilder {
+        self.api
             .request(method, format!("{}{endpoint}", self.base))
             .header(AUTHORIZATION, self.authorization.clone())
             .header(ACCEPT, "application/json")
             .query(query)
-            .send()
-            .map_err(|e| e.without_url())?)
+    }
+
+    fn request(&self, method: Method, endpoint: &str, query: &[(&str, &str)]) -> Result<Response> {
+        RateLimitRetries::default().send(self, method == Method::GET, || {
+            self.api_request(method.clone(), endpoint, query)
+        })
     }
 
     fn get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T> {
@@ -177,7 +251,7 @@ impl Disk {
         Ok(())
     }
 
-    fn wait_operation(&self, link: Url) -> Result<()> {
+    fn wait_operation(&self, link: Url, mut retries: RateLimitRetries) -> Result<()> {
         let base = Url::parse(&self.base)?;
         let path = format!("{}/operations", base.path());
         if link.origin() != base.origin()
@@ -191,12 +265,13 @@ impl Disk {
         }
         for delay in operation_poll_delays() {
             std::thread::sleep(delay);
-            let response = self
-                .api
-                .get(link.clone())
-                .header(AUTHORIZATION, self.authorization.clone())
-                .send()
-                .and_then(Response::error_for_status)
+            let response = retries
+                .send(self, true, || {
+                    self.api
+                        .get(link.clone())
+                        .header(AUTHORIZATION, self.authorization.clone())
+                })?
+                .error_for_status()
                 .map_err(|e| e.without_url())?;
             match response
                 .json::<Operation>()
@@ -212,11 +287,11 @@ impl Disk {
         Err("Disk operation is still pending".into())
     }
 
-    fn finish(&self, response: Response) -> Result<()> {
+    fn finish(&self, response: Response, retries: RateLimitRetries) -> Result<()> {
         let response = response.error_for_status().map_err(|e| e.without_url())?;
         if response.status() == StatusCode::ACCEPTED {
             let link: Link = response.json().map_err(|e| e.without_url())?;
-            self.wait_operation(Url::parse(&link.href)?)?;
+            self.wait_operation(Url::parse(&link.href)?, retries)?;
         } else if !response.status().is_success() {
             return Err(format!("Unexpected API status {}", response.status()).into());
         }
@@ -228,15 +303,18 @@ impl Disk {
     }
 
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<()> {
-        self.finish(self.request(
-            Method::POST,
-            "/resources/move",
-            &[
-                ("from", from),
-                ("path", to),
-                ("overwrite", if replace { "true" } else { "false" }),
-            ],
-        )?)
+        self.finish(
+            self.request(
+                Method::POST,
+                "/resources/move",
+                &[
+                    ("from", from),
+                    ("path", to),
+                    ("overwrite", if replace { "true" } else { "false" }),
+                ],
+            )?,
+            RateLimitRetries::default(),
+        )
     }
 
     pub fn trash(&self, path: &str, digest: Option<&str>) -> Result<()> {
@@ -244,11 +322,16 @@ impl Disk {
         if let Some(md5) = digest {
             query.push(("md5", md5));
         }
-        let response = self.request(Method::DELETE, "/resources", &query)?;
+        let mut retries = RateLimitRetries::default();
+        let conditional =
+            digest.is_some_and(|md5| md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit()));
+        let response = retries.send(self, conditional, || {
+            self.api_request(Method::DELETE, "/resources", &query)
+        })?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        self.finish(response)
+        self.finish(response, retries)
     }
 
     pub fn upload_new(&self, path: &str, file: std::fs::File) -> Result<()> {
@@ -269,7 +352,7 @@ impl Disk {
             url.path_segments_mut()
                 .map_err(|_| "Invalid operation URL")?
                 .push(&id);
-            self.wait_operation(url)?;
+            self.wait_operation(url, RateLimitRetries::default())?;
         } else if response.status() != StatusCode::CREATED {
             return Err(format!("Unexpected upload status {}", response.status()).into());
         }
@@ -374,7 +457,10 @@ impl CloudStorage for Disk {
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {
-        self.finish(self.request(Method::PUT, "/resources", &[("path", path)])?)
+        self.finish(
+            self.request(Method::PUT, "/resources", &[("path", path)])?,
+            RateLimitRetries::default(),
+        )
     }
 
     fn list(&self, parent: &str) -> Result<Vec<Resource>> {
@@ -604,6 +690,117 @@ fn async_delete_retries_quickly_and_waits_for_confirmation() -> Result<()> {
     assert_eq!(state.requests, 3);
     assert_eq!(state.completed_operations, 1);
     Ok(())
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use crate::tests::fixture::{Server, send};
+    use serde_json::json;
+
+    const DIGEST: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+    #[test]
+    fn accepted_delete_retries_the_operation_url_only() -> Result<()> {
+        let server = Server::with_responder(|stream, method, url, _, _, state| {
+            state.requests += 1;
+            match (state.requests, method, url.path()) {
+                (1, "DELETE", "/v1/disk/resources") => {
+                    send(stream, "429 Too Many Requests", "Retry-After: 1\r\n", b"")
+                }
+                (3, "GET", "/v1/disk/operations/delete") => {
+                    send(stream, "429 Too Many Requests", "Retry-After: 0\r\n", b"")
+                }
+                (2, "DELETE", "/v1/disk/resources") => {
+                    assert!(url.query_pairs().any(|(k, v)| k == "md5" && v == DIGEST));
+                    let link =
+                        json!({"href":url.join("/v1/disk/operations/delete").unwrap().as_str()});
+                    send(
+                        stream,
+                        "202 Accepted",
+                        "",
+                        &serde_json::to_vec(&link).unwrap(),
+                    );
+                }
+                (4, "GET", "/v1/disk/operations/delete") => {
+                    send(stream, "200 OK", "", br#"{"status":"success"}"#)
+                }
+                request => panic!("Unexpected request {request:?}"),
+            }
+        });
+        let start = Instant::now();
+        server.disk().trash("disk:/empty.txt", Some(DIGEST))?;
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(server.state.lock().unwrap().requests, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn list_retries_after_a_temporary_rate_limit() -> Result<()> {
+        let server = Server::with_responder(|stream, method, _, _, _, state| {
+            assert_eq!(method, "GET");
+            state.requests += 1;
+            if state.requests == 1 {
+                send(stream, "429 Too Many Requests", "Retry-After: 0\r\n", b"");
+            } else {
+                send(
+                    stream,
+                    "200 OK",
+                    "",
+                    br#"{"_embedded":{"offset":0,"total":0,"items":[]}}"#,
+                );
+            }
+        });
+        assert!(server.disk().list(ROOT)?.is_empty());
+        assert_eq!(server.state.lock().unwrap().requests, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_are_bounded_and_do_not_repeat_unconditional_deletes_or_conflicts() {
+        let server = Server::with_responder(|stream, _, url, _, _, state| {
+            state.requests += 1;
+            if url
+                .query_pairs()
+                .any(|(k, v)| k == "path" && v == "disk:/conflict")
+            {
+                send(stream, "412 Precondition Failed", "", b"");
+            } else {
+                send(stream, "429 Too Many Requests", "Retry-After: 0\r\n", b"");
+            }
+        });
+        let disk = server.disk();
+        assert!(disk.trash("disk:/file", Some(DIGEST)).is_err());
+        assert_eq!(server.state.lock().unwrap().requests, 4);
+        assert!(disk.trash("disk:/folder", None).is_err());
+        assert_eq!(server.state.lock().unwrap().requests, 5);
+        assert!(disk.trash("disk:/conflict", Some(DIGEST)).is_err());
+        assert_eq!(server.state.lock().unwrap().requests, 6);
+    }
+
+    #[test]
+    fn throttled_delete_pauses_reads_on_other_sessions_at_the_same_endpoint() {
+        let server = Server::with_responder(|stream, _, _, _, _, state| {
+            state.requests += 1;
+            send(
+                stream,
+                "429 Too Many Requests",
+                "Retry-After: 3600\r\n",
+                b"",
+            );
+        });
+        let disk = server.disk();
+        assert!(disk.trash("disk:/first", Some(DIGEST)).is_err());
+        let reader = server.disk();
+        assert!(reader.list(ROOT).is_err());
+        assert_eq!(server.state.lock().unwrap().requests, 1);
+        let other_server = Server::new();
+        assert!(other_server.disk().list(ROOT).is_ok());
+        assert_eq!(
+            retry_after_delay(&HeaderValue::from_static("Fri, 02 Jan 1970 12:00:00 GMT")),
+            Some(Duration::ZERO)
+        );
+    }
 }
 
 #[test]

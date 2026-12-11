@@ -395,7 +395,14 @@ impl Volume {
         if parent.as_os_str().is_empty() {
             return Err(STATUS_ACCESS_DENIED);
         }
-        let ns = self.directory(&parent, false)?;
+        let index = key(&parent);
+        let ns = loop {
+            let ns = self.directory(&parent, false)?;
+            if !ns.deletes.conflicts(&index) {
+                break ns;
+            }
+            drop(self.directory_ready.wait(ns).unwrap());
+        };
         let prefix = format!("{}\\", key(&parent));
         if ns
             .nodes

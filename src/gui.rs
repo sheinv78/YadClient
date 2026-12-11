@@ -786,6 +786,9 @@ impl CloudPane {
                     }
                     runtime::Progress::Syncing => self.set_status(Text::Syncing),
                     runtime::Progress::Current => self.set_status(Text::Current),
+                    runtime::Progress::DeleteFailed(error) => {
+                        self.set_error(Text::DeleteFailed, error.into())
+                    }
                     runtime::Progress::Retrying(error) => {
                         self.set_error(Text::Retrying, error.into())
                     }
